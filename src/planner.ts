@@ -7,30 +7,32 @@ export interface ModelCompleter {
   complete(systemPrompt: string, userPrompt: string): Promise<string>;
 }
 
-const BUILTIN_SKILL_IDS = new Set(["repo-docs-guide", "dev-workflow", "memory-workflow"]);
+const BUILTIN_SKILL_IDS = new Set(["memory-workflow"]);
 
 const SYSTEM_PROMPT = `你是 Pi Coding Agent 插件 /project-env 的环境规划助手。
 你的职责是根据用户的自然语言目标、仓库现状快照和已有环境配置，输出一个严格符合 JSON 格式的结构化变更方案。
 
 必须遵守以下核心原则：
-1. 严格区分「项目目标 (project.goal)」和「本次操作 (operation_summary)」：
-   - 当仓库已初始化（isInitialized=true）且已有 project.goal 时，除非用户明确要求修改项目目标本身，否则 project.goal_action 必须为 "keep" 且 goal_explicitly_requested 为 false。例如“增加团队记忆库”、“增加一条 API 兼容性规则”属于配置变更，绝不能修改 project.goal。
+1. 严格区分「项目目标 (AGENTS.md 中的 ## 项目目标)」和「本次操作 (operation_summary)」：
+   - 当仓库已初始化（isInitialized=true）且已有 existing_env.project_goal 时，除非用户明确要求修改项目目标本身，否则 project.goal_action 必须为 "keep" 且 goal_explicitly_requested 为 false。例如“增加团队记忆库”、“增加一条 API 兼容性规则”属于配置变更，绝不能修改项目目标。
    - 首次初始化（isInitialized=false）时，如果用户只描述了环境需求而未说明项目做什么，优先从 README 或项目清单提炼一句简洁的项目目标；若缺少事实依据，设 goal_action="set", goal=""（允许留空，禁止编造）。
 2. 知识来源必须基于真实存在的文件或用户输入：
    - type="repo_doc" 的 path 只能从仓库扫描到的 docs 列表中选取真实存在的路径，禁止虚构不存在的文档。
-   - 若用户强调“优先使用仓库文档”或“只用仓库文档”，应将相关真实文档加入 knowledge.sources，并启用 skill "repo-docs-guide"。
+   - 若用户强调“优先使用仓库文档”或“只用仓库文档”，将相关真实文档加入 knowledge.sources。
 3. 记忆库意图判定 (memory.intent)：
    - 用户明确说“不用”、“暂时不用”、“禁用”记忆库 -> "disable"。
    - 用户指定绑定已有记忆库（写库或只读共享库，且未要求新建项目库） -> "bind"，将明确提到的库名分别填入 write_store（如仅查共享库可省略 write_store）和 read_only_stores。
    - 用户要求“创建项目记忆库” -> "create"；如果同时提到接入某个团队/共享只读库供查询，把该库名填入 read_only_stores。
    - 用户未提及记忆库 -> "unspecified"。
-4. 模板与规则选择：
-   - 内置 Skill ID 仅限："repo-docs-guide"、"dev-workflow"、"memory-workflow"。
-   - 若 memory.intent 为 "disable"，绝对不要在 skills.enable 中包含 "memory-workflow"，也不要在任何 custom skill、rules 或 project_requirements 中出现查询或写入记忆库的步骤。
+4. Skills 与 Rules 选择（克制、零样板）：
+   - 不要主动生成泛化的通用开发流程或文档列举 Skill；.pi/skills/ 允许为空。
+   - memory-workflow 会在记忆库就绪时由插件自动管理；skills.enable 默认留空 []。
+   - 仅在用户明确提出某项可复用的专属操作流程（如发布流程、数据迁移步骤）时，才在 skills.custom 中创建。
+   - 若 memory.intent 为 "disable"，绝对不要在任何 custom skill、rules 或 project_requirements 中出现查询或写入记忆库的步骤。
    - 若用户要求新增某条规则（如“增加一条公共 API 兼容性规则”），在 rules.add_or_update 中生成结构化规则，id 使用简洁 kebab-case（如 "public-api-compatibility"），写清楚触发条件 (trigger) 和具体要求 (guidelines)。
    - 如果某条规则或要求在当前仓库中已经存在且本次目标并未要求修改它，请保持现状（不要为了换措辞而重复改写已有规则、目标或需求！）。
 5. 幂等性（非常重要）：
-   - 如果现有配置、Skills、Rules 和项目要求已经完全满足用户本次输入的目标，请输出保持现状的方案：project.goal_action="keep"，knowledge.action="keep"，project_requirements.action="keep"，rules.add_or_update=[]，skills.custom=[]。
+   - 如果现有配置、项目目标、Skills、Rules 和项目要求已经完全满足用户本次输入的目标，请输出保持现状的方案：project.goal_action="keep"，knowledge.action="keep"，project_requirements.action="keep"，rules.add_or_update=[]，skills.custom=[]。
 
 仅输出一个合法 JSON 对象，不要包含额外解释文本，schema 如下：
 {
@@ -53,7 +55,7 @@ const SYSTEM_PROMPT = `你是 Pi Coding Agent 插件 /project-env 的环境规�
     "read_only_stores": ["可选只读库名"]
   },
   "skills": {
-    "enable": ["dev-workflow"],
+    "enable": [],
     "disable": [],
     "custom": []
   },
@@ -89,6 +91,7 @@ export function buildPlannerUserPrompt(userGoal: string, snapshot: RepoSnapshot)
     },
     existing_env: {
       config: snapshot.existingConfig ?? null,
+      project_goal: snapshot.existingProjectGoal,
       agents_requirements: snapshot.existingAgentsRequirements,
       skills: snapshot.existingSkills,
       rules: snapshot.existingRules,
@@ -126,7 +129,7 @@ function containsMemoryWords(text: string): boolean {
 
 /**
  * Validates and normalizes the LLM-produced plan with strict safety guards:
- * - Protects existing project.goal on updates unless explicitly requested
+ * - Protects existing project goal (in AGENTS.md) on updates unless explicitly requested
  * - Verifies repo_doc paths actually exist on disk
  * - Strips memory skills/instructions when memory is disabled
  * - Deduplicates & normalizes rules/skills/requirements
@@ -144,7 +147,7 @@ export function validateAndNormalizePlan(rawObj: unknown, snapshot: RepoSnapshot
         ? "更新项目 AI 开发环境"
         : "初始化项目 AI 开发环境";
 
-  // 1. Project section + project.goal protection
+  // 1. Project section + project goal protection
   const rawProj = (obj.project && typeof obj.project === "object" ? obj.project : {}) as Record<string, unknown>;
   const rawGoalAction = rawProj.goal_action;
   let goal_action: "keep" | "set" | "clear" =
@@ -156,7 +159,7 @@ export function validateAndNormalizePlan(rawObj: unknown, snapshot: RepoSnapshot
   const goal_explicitly_requested = rawProj.goal_explicitly_requested === true;
   let goal = typeof rawProj.goal === "string" ? rawProj.goal.trim() : undefined;
 
-  if (snapshot.isInitialized && snapshot.existingConfig?.project?.goal && !goal_explicitly_requested) {
+  if (snapshot.isInitialized && snapshot.existingProjectGoal && !goal_explicitly_requested) {
     goal_action = "keep";
     goal = undefined;
   }
@@ -224,9 +227,7 @@ export function validateAndNormalizePlan(rawObj: unknown, snapshot: RepoSnapshot
   const enableSet = new Set(
     asStringArray(rawSkills.enable).filter((id) => BUILTIN_SKILL_IDS.has(id)),
   );
-  const disableSet = new Set(
-    asStringArray(rawSkills.disable).filter((id) => BUILTIN_SKILL_IDS.has(id)),
-  );
+  const disableSet = new Set(asStringArray(rawSkills.disable).map(slugify));
 
   // Guard: never enable memory-workflow when user disabled memory.
   if (memIntent === "disable") {

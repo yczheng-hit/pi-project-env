@@ -95,7 +95,6 @@ export interface MergeConfigInput {
   existing?: AgentsEnvConfig;
   projectId: string;
   projectName: string;
-  projectGoal: string;
   knowledgeAction: "keep" | "set" | "merge";
   knowledgeSources: KnowledgeSource[];
   memory: MemoryConfig;
@@ -104,19 +103,20 @@ export interface MergeConfigInput {
 /**
  * Merges updated environment fields into existing config while preserving
  * unrelated keys and unknown fields at both top-level and nested sections.
+ * Project goal is maintained solely in AGENTS.md (legacy project.goal in YAML is stripped).
  */
 export function mergeAgentsEnvConfig(input: MergeConfigInput): AgentsEnvConfig {
   const base: Record<string, unknown> = input.existing ? { ...input.existing } : {};
-  const existingProject =
+  const existingProject: Record<string, unknown> =
     input.existing?.project && typeof input.existing.project === "object"
       ? { ...input.existing.project }
       : {};
+  const { goal: _legacyGoal, ...restProject } = existingProject;
 
   const mergedProject = {
-    ...existingProject,
+    ...restProject,
     id: input.existing?.project?.id || input.projectId,
     name: input.projectName || input.existing?.project?.name || "project",
-    goal: input.projectGoal,
   };
 
   let mergedKnowledge = input.existing?.knowledge

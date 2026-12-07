@@ -60,11 +60,13 @@ memory:
       existing,
       projectId: "should-not-overwrite",
       projectName: "order-service",
-      projectGoal: "处理电商订单生命周期",
       knowledgeAction: "set",
       knowledgeSources: [{ type: "repo_doc", path: "README.md", description: "换了措辞的新说明" }],
       memory: { mode: "disabled", status: "disabled", adapter: "basic-memory" },
     });
+
+    // Legacy project.goal is stripped from YAML since AGENTS.md is now the single source of truth.
+    expect("goal" in merged.project).toBe(false);
 
     expect(merged.project.id).toBe("order-svc-123456");
     expect(merged.project.team).toBe("commerce");
@@ -126,10 +128,15 @@ describe("planner validation guards", () => {
     const dir = makeTempRepo();
     writeFileSync(join(dir, "README.md"), "# Order Service\n", "utf8");
     writeFileSync(
+      join(dir, "AGENTS.md"),
+      `# AGENTS.md\n\n${AGENTS_BEGIN_MARKER}\n\n## 项目目标\n\n管理订单生命周期\n\n${AGENTS_END_MARKER}\n`,
+      "utf8",
+    );
+    writeFileSync(
       join(dir, ".agents-env.yaml"),
       serializeConfigYaml({
         schema_version: 1,
-        project: { id: "order-111111", name: "order", goal: "管理订单生命周期" },
+        project: { id: "order-111111", name: "order" },
         memory: { mode: "disabled", status: "disabled" },
       }),
       "utf8",

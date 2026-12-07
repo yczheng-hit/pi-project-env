@@ -14,16 +14,12 @@ import { resolveMemory } from "./memory/resolver.js";
 import { generateEnvPlan, type ModelCompleter } from "./planner.js";
 import { scanRepository } from "./scanner.js";
 import {
-  getBuiltinSkillWhenToUse,
   isMemoryReady,
   renderAgentsManagedBlock,
   renderCustomSkill,
-  renderDevWorkflowSkill,
   renderMemoryWorkflowSkill,
-  renderRepoDocsSkill,
   renderRuleMarkdown,
   type RuleIndexEntry,
-  type SkillIndexEntry,
 } from "./templates.js";
 import type {
   ConflictDetail,
@@ -88,7 +84,7 @@ function computeFinalGoal(
   goalAction: "keep" | "set" | "clear",
   plannedGoal?: string,
 ): string {
-  const existingGoal = snapshot.existingConfig?.project?.goal ?? "";
+  const existingGoal = snapshot.existingProjectGoal;
   if (goalAction === "clear") return "";
   if (goalAction === "keep") return existingGoal;
   return plannedGoal ?? existingGoal;
@@ -107,7 +103,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   // 2. Ask real LLM for structured change plan
   const plan = await generateEnvPlan(options.userGoal, snapshot, options.completer);
 
-  // 3. Determine stable project identity & goal
+  // 3. Determine stable project identity & goal (goal lives solely in AGENTS.md)
   const projectId =
     snapshot.existingConfig?.project?.id || deriveProjectId(cwd, snapshot.gitRemote);
   const projectName = plan.project.name || snapshot.existingConfig?.project?.name || snapshot.dirName;
@@ -127,12 +123,11 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     ui,
   });
 
-  // 5. Merge .agents-env.yaml (preserving unrelated and unknown fields)
+  // 5. Merge .agents-env.yaml (preserving unrelated and unknown fields; goal stays in AGENTS.md)
   const mergedConfig = mergeAgentsEnvConfig({
     existing: snapshot.existingConfig,
     projectId,
     projectName,
-    projectGoal,
     knowledgeAction: plan.knowledge.action,
     knowledgeSources: plan.knowledge.sources,
     memory: memoryResult.memory,
@@ -156,14 +151,14 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const yamlContent = serializeConfigYaml(mergedConfig);
   recordOutcome(CONFIG_FILENAME, writeIfChanged(cwd, CONFIG_FILENAME, yamlContent));
 
-  // 6. Decide, clean up disabled, and materialize Skills
+  // 6. Clean up disabled skills and materialize active skills (memory-workflow + explicit custom skills)
   const memoryReady = isMemoryReady(mergedConfig);
   const disabledSkills = new Set(plan.skills.disable);
   if (!memoryReady) {
     disabledSkills.add("memory-workflow");
   }
 
-  // Actually remove disabled template skills from disk so Pi no longer auto-discovers them.
+  // Remove disabled template skills from disk so Pi stops auto-discovering stale skills.
   for (const skillId of [...disabledSkills].sort()) {
     const relPath = `.pi/skills/${skillId}/SKILL.md`;
     const reason =
@@ -179,78 +174,31 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     }
   }
 
-  const desiredBuiltinSkills = new Set<string>();
-
-  // Preserve already-present builtin skills unless disabled.
+  // Preserve existing untouched/user-owned skills that are not being rewritten or disabled.
+  const plannedCustomSkillNames = new Set(plan.skills.custom.map((c) => slugify(c.name)));
   for (const existingSkill of snapshot.existingSkills) {
-    if (existingSkill.isTemplate && !disabledSkills.has(existingSkill.name)) {
-      desiredBuiltinSkills.add(existingSkill.name);
-    }
-  }
-
-  for (const skillId of plan.skills.enable) {
-    if (!disabledSkills.has(skillId)) {
-      desiredBuiltinSkills.add(skillId);
-    }
-  }
-
-  // Auto-enable memory-workflow when memory is ready and not explicitly disabled.
-  if (memoryReady && !disabledSkills.has("memory-workflow")) {
-    desiredBuiltinSkills.add("memory-workflow");
-  }
-
-  // If repo docs exist and knowledge sources include repo_doc, ensure repo-docs-guide on init.
-  const hasRepoDocSources = (mergedConfig.knowledge?.sources ?? []).some(
-    (s) => s.type === "repo_doc" && s.path && existsSync(join(cwd, s.path)),
-  );
-  if (hasRepoDocSources && !disabledSkills.has("repo-docs-guide") && !snapshot.isInitialized) {
-    desiredBuiltinSkills.add("repo-docs-guide");
-  }
-
-  const skillIndexMap = new Map<string, SkillIndexEntry>();
-
-  // Keep user-owned existing skills untouched and indexed (unless explicitly removed above).
-  for (const existingSkill of snapshot.existingSkills) {
-    if (!existingSkill.isTemplate && existsSync(join(cwd, existingSkill.path))) {
-      if (!preserved.includes(existingSkill.path)) {
-        preserved.push(existingSkill.path);
-      }
-      skillIndexMap.set(existingSkill.name, {
-        name: existingSkill.name,
-        path: existingSkill.path,
-        whenToUse: existingSkill.summary || "项目自建 Skill，按其 SKILL.md 说明调用。",
-      });
+    if (!existsSync(join(cwd, existingSkill.path))) continue;
+    if (disabledSkills.has(existingSkill.name)) continue;
+    if (existingSkill.name === "memory-workflow" && memoryReady) continue;
+    if (plannedCustomSkillNames.has(existingSkill.name)) continue;
+    if (!preserved.includes(existingSkill.path)) {
+      preserved.push(existingSkill.path);
     }
   }
 
   const cliBinHint = process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN?.trim() || "basic-memory";
 
-  // Render builtin skills
-  for (const skillId of [...desiredBuiltinSkills].sort()) {
-    const relPath = `.pi/skills/${skillId}/SKILL.md`;
-    let content: string | undefined;
-    if (skillId === "repo-docs-guide") {
-      content = renderRepoDocsSkill(snapshot.docs, mergedConfig.knowledge?.sources ?? []);
-    } else if (skillId === "dev-workflow") {
-      content = renderDevWorkflowSkill(snapshot.detectedStack);
-    } else if (skillId === "memory-workflow" && memoryReady) {
-      content = renderMemoryWorkflowSkill(mergedConfig, cliBinHint);
-    }
-    if (!content) continue;
-
+  // Materialize memory-workflow only when memory is ready and not explicitly disabled.
+  if (memoryReady && !disabledSkills.has("memory-workflow")) {
+    const relPath = ".pi/skills/memory-workflow/SKILL.md";
+    const content = renderMemoryWorkflowSkill(mergedConfig, cliBinHint);
     const outcome = await applyTemplateFile(cwd, relPath, content, ui);
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
-
-    skillIndexMap.set(skillId, {
-      name: skillId,
-      path: relPath,
-      whenToUse: getBuiltinSkillWhenToUse(skillId),
-    });
   }
 
-  // Render custom skills requested by plan
+  // Materialize custom skills explicitly requested by user goal.
   for (const custom of plan.skills.custom) {
     const safeName = slugify(custom.name);
     if (disabledSkills.has(safeName)) continue;
@@ -260,12 +208,6 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
-
-    skillIndexMap.set(safeName, {
-      name: safeName,
-      path: relPath,
-      whenToUse: custom.when_to_use || custom.description,
-    });
   }
 
   // 7. Execute rule removals, then materialize added/updated Rules
@@ -292,7 +234,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   // Keep surviving existing rules indexed.
   for (const existingRule of snapshot.existingRules) {
     if (!existsSync(join(cwd, existingRule.path))) {
-      continue; // Rule was removed above
+      continue;
     }
     ruleIndexMap.set(existingRule.name, {
       name: existingRule.name,
@@ -328,7 +270,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     });
   }
 
-  // 8. Render and merge AGENTS.md (explicit marker section only)
+  // 8. Render and merge AGENTS.md (explicit marker section only; includes Project Goal directly)
   const mergedRequirements = mergeRequirements(
     snapshot.existingAgentsRequirements,
     plan.project_requirements.action,
@@ -338,8 +280,8 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const agentsManagedBlock = renderAgentsManagedBlock({
     cwd,
     config: mergedConfig,
+    projectGoal,
     requirements: mergedRequirements,
-    skills: [...skillIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
     rules: [...ruleIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
   });
 
@@ -351,6 +293,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   return {
     mode,
     operationSummary: plan.operation_summary,
+    projectGoal,
     created,
     updated,
     removed,
@@ -370,7 +313,7 @@ export function formatExecutionReport(report: ExecutionReport): string {
     "",
     `- 本次操作：${report.operationSummary}`,
     `- 项目标识：\`${report.config.project.id}\`（名称：${report.config.project.name}）`,
-    `- 项目目标：${report.config.project.goal || "（未设置）"}`,
+    `- 项目目标：${report.projectGoal || "（未设置）"}`,
     `- 记忆库状态：${report.memorySummary}`,
     "",
     `- **已创建 (${report.created.length})**：${report.created.length > 0 ? report.created.join(", ") : "无"}`,

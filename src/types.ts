@@ -23,7 +23,6 @@ export interface MemoryConfig {
 export interface ProjectConfig {
   id: string;
   name: string;
-  goal: string;
   [key: string]: unknown;
 }
 
@@ -94,6 +93,7 @@ export interface RepoSnapshot {
   existingConfig?: AgentsEnvConfig;
   existingConfigRaw?: string;
   existingAgentsMd?: string;
+  existingProjectGoal: string;
   existingAgentsRequirements: string[];
   existingSkills: Array<{ name: string; path: string; isTemplate: boolean; summary?: string }>;
   existingRules: Array<{ name: string; path: string; isTemplate: boolean; trigger?: string; title?: string }>;
@@ -120,6 +120,7 @@ export interface ConflictDetail {
 export interface ExecutionReport {
   mode: "init" | "update";
   operationSummary: string;
+  projectGoal: string;
   created: string[];
   updated: string[];
   removed: string[];

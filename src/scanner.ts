@@ -148,6 +148,27 @@ function detectStack(cwd: string): { stack: string[]; manifestSummary?: string }
   };
 }
 
+export function parseExistingProjectGoal(agentsMd?: string, existingConfig?: Record<string, unknown>): string {
+  if (agentsMd) {
+    const match = agentsMd.match(
+      /##\s+项目目标\s*\n([\s\S]*?)(?=\n##\s+|\n<!--\s*project-env:end\s*-->|$)/,
+    );
+    if (match) {
+      const text = match[1].trim();
+      if (text && text !== "（暂未设置）") {
+        return text;
+      }
+      return "";
+    }
+  }
+  // Backward compatibility: migrate legacy project.goal from .agents-env.yaml if AGENTS.md lacks it.
+  const proj = existingConfig?.project as Record<string, unknown> | undefined;
+  if (proj && typeof proj.goal === "string" && proj.goal.trim()) {
+    return proj.goal.trim();
+  }
+  return "";
+}
+
 function parseExistingRequirements(agentsMd?: string): string[] {
   if (!agentsMd) return [];
   const match = agentsMd.match(/##\s+项目专属要求\s*\n([\s\S]*?)(?=\n##\s+|\n<!--\s*project-env:end\s*-->|$)/);
@@ -254,6 +275,7 @@ export function scanRepository(cwd: string): RepoSnapshot {
     existingConfig,
     existingConfigRaw,
     existingAgentsMd,
+    existingProjectGoal: parseExistingProjectGoal(existingAgentsMd, existingConfig),
     existingAgentsRequirements: parseExistingRequirements(existingAgentsMd),
     existingSkills: scanExistingSkills(cwd),
     existingRules: scanExistingRules(cwd),

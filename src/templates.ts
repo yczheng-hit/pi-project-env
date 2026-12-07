@@ -3,13 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILENAME, slugify } from "./config.js";
 import { TEMPLATE_MARKER_PREFIX } from "./scanner.js";
-import type {
-  AgentsEnvConfig,
-  CustomSkillSpec,
-  KnowledgeSource,
-  RepoSnapshot,
-  RuleSpec,
-} from "./types.js";
+import type { AgentsEnvConfig, CustomSkillSpec, RuleSpec } from "./types.js";
 
 export const AGENTS_BEGIN_MARKER = "<!-- project-env:begin -->";
 export const AGENTS_END_MARKER = "<!-- project-env:end -->";
@@ -22,7 +16,7 @@ export function computeTemplateSignature(contentWithoutMarkerLine: string): stri
 
 /**
  * Inserts an explicit template marker with an inline 12-hex body signature.
- * This lets us distinguish normal template/config upgrades (untouched template)
+ * Distinguishes normal template/config upgrades (untouched template)
  * from real manual edits without storing any hash table in .agents-env.yaml.
  */
 export function buildSignedTemplate(id: string, beforeMarker: string[], afterMarker: string[]): string {
@@ -51,12 +45,6 @@ export function inspectTemplateFile(content: string): TemplateFileKind {
   return actualSig === expectedSig ? "untouched_template" : "modified_template";
 }
 
-export interface SkillIndexEntry {
-  name: string;
-  path: string;
-  whenToUse: string;
-}
-
 export interface RuleIndexEntry {
   name: string;
   path: string;
@@ -65,84 +53,6 @@ export interface RuleIndexEntry {
 
 export function isMemoryReady(config: AgentsEnvConfig): boolean {
   return config.memory?.status === "ready" && config.memory?.mode !== "disabled";
-}
-
-export function renderRepoDocsSkill(docs: string[], sources: KnowledgeSource[]): string {
-  const existingDocs = [
-    ...new Set([
-      ...sources.filter((s) => s.type === "repo_doc" && s.path).map((s) => s.path as string),
-      ...docs,
-    ]),
-  ].sort();
-
-  const docLines =
-    existingDocs.length > 0
-      ? existingDocs.map((d) => `- \`${d}\``).join("\n")
-      : "- 当前仓库尚无独立文档文件；新增文档后可同步登记到 `.agents-env.yaml` 的 `knowledge.sources`。";
-
-  return buildSignedTemplate(
-    "repo-docs-guide",
-    [
-      "---",
-      "name: repo-docs-guide",
-      "description: 优先查阅仓库内文档与项目配置以获取架构、约定与使用说明。",
-      "---",
-    ],
-    [
-      "",
-      "# 仓库文档查阅指南",
-      "",
-      "在设计改动、回答项目问题或修改接口前，优先从仓库内已存在的文档获取事实依据。",
-      "",
-      "## 优先查阅路径",
-      docLines,
-      "",
-      "## 执行步骤",
-      `1. 读取 \`${CONFIG_FILENAME}\` 了解项目目标与已登记的知识来源。`,
-      "2. 按需查阅上述仓库文档，避免依赖未经核实的假设。",
-      "3. 若文档与代码实现存在差异，以代码与测试为准，并在变更中同步更新相关文档。",
-      "",
-    ],
-  );
-}
-
-export function renderDevWorkflowSkill(stack: string[]): string {
-  const stackLabel = stack.length > 0 ? stack.join(" / ") : "通用项目";
-  const verificationHints: string[] = [];
-  if (stack.includes("Python")) {
-    verificationHints.push("运行项目的 Python 测试与静态检查（如 `pytest`、`ruff` 或项目配置命令）。");
-  }
-  if (stack.includes("Node.js/TypeScript")) {
-    verificationHints.push("运行 `package.json` 中定义的构建、类型检查与测试脚本。");
-  }
-  if (stack.includes("Go")) {
-    verificationHints.push("运行 `go test ./...` 与相关 lint 检查。");
-  }
-  if (verificationHints.length === 0) {
-    verificationHints.push("运行项目已有的测试、构建或最小可复现验证命令确认改动有效。");
-  }
-
-  return buildSignedTemplate(
-    "dev-workflow",
-    [
-      "---",
-      "name: dev-workflow",
-      `description: 适用于 ${stackLabel} 的标准需求分析、改动实施与验证流程。`,
-      "---",
-    ],
-    [
-      "",
-      `# ${stackLabel} 开发工作流`,
-      "",
-      "## 执行步骤",
-      `1. 读取 \`${CONFIG_FILENAME}\` 与 \`AGENTS.md\`，明确项目目标及适用规则。`,
-      "2. 修改前先检查相关代码、文档和现有测试，保持最小且清晰的改动范围。",
-      "3. 完成改动后执行验证：",
-      ...verificationHints.map((h) => `   - ${h}`),
-      "4. 总结变更内容、验证命令及未覆盖项。",
-      "",
-    ],
-  );
 }
 
 export function renderMemoryWorkflowSkill(config: AgentsEnvConfig, cliCommand = "basic-memory"): string {
@@ -218,7 +128,7 @@ export function renderCustomSkill(spec: CustomSkillSpec): string {
   const steps =
     spec.steps.length > 0
       ? spec.steps.map((s, idx) => `${idx + 1}. ${s}`)
-      : ["1. 阅读 `.agents-env.yaml` 与相关规则后执行任务。"];
+      : ["1. 阅读 `AGENTS.md` 与相关规则后执行任务。"];
 
   return buildSignedTemplate(
     safeName,
@@ -262,27 +172,33 @@ export function renderRuleMarkdown(rule: RuleSpec): string {
 export interface RenderAgentsBlockInput {
   cwd: string;
   config: AgentsEnvConfig;
+  projectGoal: string;
   requirements: string[];
-  skills: SkillIndexEntry[];
   rules: RuleIndexEntry[];
 }
 
 export function renderAgentsManagedBlock(input: RenderAgentsBlockInput): string {
-  const { cwd, config, requirements, skills, rules } = input;
+  const { cwd, config, projectGoal, requirements, rules } = input;
   const lines: string[] = [AGENTS_BEGIN_MARKER, ""];
 
-  // Section 1: Project-specific requirements
-  lines.push("## 项目专属要求", "");
-  lines.push(`- 项目目标以 \`${CONFIG_FILENAME}\` 中的 \`project.goal\` 为唯一事实源。`);
-  for (const req of requirements) {
-    lines.push(`- ${req}`);
-  }
+  // Section 1: Project Goal (single source of truth directly in AGENTS.md)
+  lines.push("## 项目目标", "");
+  lines.push(projectGoal.trim() || "（暂未设置）");
   lines.push("");
 
-  // Section 2: Environment usage instructions
+  // Section 2: Project-specific requirements (only if present)
+  if (requirements.length > 0) {
+    lines.push("## 项目专属要求", "");
+    for (const req of requirements) {
+      lines.push(`- ${req}`);
+    }
+    lines.push("");
+  }
+
+  // Section 3: Environment usage instructions
   lines.push("## 环境使用说明", "");
   lines.push("### 项目配置与知识来源", "");
-  lines.push(`- 项目配置入口：\`${CONFIG_FILENAME}\`（包含项目标识、目标及知识/记忆配置）。`);
+  lines.push(`- 项目配置入口：\`${CONFIG_FILENAME}\`（包含项目标识及知识/记忆配置）。`);
 
   const repoSources = (config.knowledge?.sources ?? []).filter(
     (s) => s.type !== "repo_doc" || (s.path && existsSync(join(cwd, s.path))),
@@ -313,18 +229,6 @@ export function renderAgentsManagedBlock(input: RenderAgentsBlockInput): string 
   }
   lines.push("");
 
-  // Skills routing
-  lines.push("### 可用 Skills（按任务调用）", "");
-  const existingSkills = skills.filter((s) => existsSync(join(cwd, s.path)));
-  if (existingSkills.length > 0) {
-    for (const skill of existingSkills) {
-      lines.push(`- **${skill.name}**（\`${skill.path}\`）：${skill.whenToUse}`);
-    }
-  } else {
-    lines.push("- 当前未启用内置 Skill，可根据需要放入 `.pi/skills/<skill-name>/SKILL.md`。");
-  }
-  lines.push("");
-
   // Rules routing: strictly "trigger + existing file path"
   lines.push("### 项目规则（触发条件 + 文件路径）", "");
   const existingRules = rules.filter((r) => existsSync(join(cwd, r.path)));
@@ -339,21 +243,4 @@ export function renderAgentsManagedBlock(input: RenderAgentsBlockInput): string 
 
   lines.push("", AGENTS_END_MARKER);
   return lines.join("\n");
-}
-
-export function getBuiltinSkillWhenToUse(skillId: string): string {
-  switch (skillId) {
-    case "repo-docs-guide":
-      return "需要查阅项目文档、架构说明或核对仓库既有约定时调用。";
-    case "dev-workflow":
-      return "开展功能开发、缺陷修复及测试验证任务时调用。";
-    case "memory-workflow":
-      return "需要查询团队/项目记忆库或记录关键项目决策时调用。";
-    default:
-      return "按 Skill 说明在对应开发任务中调用。";
-  }
-}
-
-export function defaultStackForSnapshot(snapshot: RepoSnapshot): string[] {
-  return snapshot.detectedStack;
 }

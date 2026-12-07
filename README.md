@@ -5,17 +5,16 @@
 ## 功能特性
 
 - **单命令支持初始化与增量更新**：首次运行按目标初始化；后续运行结合现有配置只修改本次目标涉及的部分。
-- **Pi 运行时主动生效（`before_agent_start` 钩子）**：当项目存在 `.agents-env.yaml` 时，扩展会在每次代理启动前自动将项目目标、已就绪记忆库的真实 CLI 命令与 `.pi/rules/*.md` 触发路由注入 `systemPromptOptions.sections.project_env`，不单靠静态提示词“求模型自觉读”。
+- **Pi 运行时主动生效（`before_agent_start` 钩子）**：当存在已就绪记忆库或 `.pi/rules/*.md` 规则时，扩展会在下一轮对话启动前自动将活跃记忆库 CLI 绑定与规则触发路由注入 `systemPromptOptions.sections.project_env`（`ctx.reload()` 刷新静态资源，`before_agent_start` 在下次 agent run 开始前注入运行时段）。
 - **真实模型规划 + 插件代码确定性执行**：通过 Pi 1.7.0 `ctx.modelRegistry.complete()` 走真实模型调用生成结构化变更方案，再由插件代码完成 Schema 校验、YAML 字段保留合并、标记区合并、记忆库调用、冲突检测、安全清理与报告。
-- **区分「项目目标」与「本次操作」**：更新请求不会误改写既有 `project.goal`；首次初始化优先从 `README` / 项目清单提取目标，无依据允许留空。
-- **可维护的项目产物**：
-  - `AGENTS.md`（保留人工内容，仅更新 `<!-- project-env:begin -->` ~ `<!-- project-env:end -->` 显式标记区）
-  - `.agents-env.yaml`（单一事实源，保留无关配置与未知字段，无冗余哈希表与双层状态嵌套）
-  - `.pi/skills/<skill-name>/SKILL.md`（内置模板随插件分发，带内联短签名标记；无标记的自管文件直接跳过保留，未改过的模板可静默升级零误报，人工改过的模板冲突时展示 diff 并默认保留；停用或禁用记忆库时自动清理未改过的过期 Skill，避免 Pi 继续发现它）
+- **区分「项目目标」与「本次操作」**：项目目标以 `AGENTS.md` 中的 `## 项目目标` 为唯一事实源（人和模型一眼可见，不在 `.agents-env.yaml` 重复存储）；更新请求不会误改写既有项目目标；首次初始化优先从 `README` / 项目清单提取，无依据允许留空。
+- **克制、零样板的项目产物**：
+  - `AGENTS.md`（保留人工内容，仅更新 `<!-- project-env:begin -->` ~ `<!-- project-env:end -->` 显式标记区；直接承载项目目标、专属要求、知识/记忆来源与规则入口，不重复 Pi `<available_skills>` 已加载的 Skill 列表）
+  - `.agents-env.yaml`（纯机器结构化配置：`schema_version`、`project.{id, name}`、`knowledge`、`memory`，保留无关与未知字段）
+  - `.pi/skills/<skill-name>/SKILL.md`（默认允许为空，不强塞泛化样板 Skill；仅在记忆库就绪时自动生成绑定真实 Basic Memory 命令的 `memory-workflow`，或按用户明确要求生成项目专属流程 Skill；带内联短签名标记以零误报区分正常升级与人工修改冲突，停用/禁用记忆库时自动清理未改动文件）
   - `.pi/rules/<rule-name>.md`（在 `AGENTS.md` 与运行时上下文中以「触发条件 + 存在路径」索引，支持 `rules.remove` 安全移除）
-- **记忆库五分支管理（真实 Basic Memory 1.1+ 适配）**：明确禁用（不删后端数据）、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复；生成的 `memory-workflow` Skill 绑定真实可执行的 `basic-memory tool search/read/write/recent` 命令与 `bm_*` MCP 指引。
+- **记忆库五分支管理（真实 Basic Memory 1.1+ 适配）**：明确禁用（不删后端数据）、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复。
 - **重复运行零变更**：同一目标、同一仓库状态连续执行两次，第二次报告零变更且不重写文件。
-
 ## 安装
 
 要求：Pi Coding Agent `1.7.0+`、Node.js `20+`。

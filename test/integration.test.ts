@@ -66,19 +66,21 @@ describe("/project-env integration scenarios", () => {
 
     expect(report.mode).toBe("init");
     expect(report.hasFileChanges).toBe(true);
-    expect(report.config.project.goal).toBe("");
+    expect(report.projectGoal).toBe("");
+    expect("goal" in report.config.project).toBe(false);
     expect(report.config.memory?.mode).toBe("disabled");
     expect(report.config.memory?.status).toBe("disabled");
     expect(adapter.createCalls).toBe(0);
 
-    // Empty .pi/skills and .pi/rules allowed; no memory steps in AGENTS.md
+    // Empty .pi/skills and .pi/rules allowed; no boilerplate skills or memory steps in AGENTS.md
     const agents = readFileSync(join(cwd, "AGENTS.md"), "utf8");
-    expect(agents).toContain("## 项目专属要求");
+    expect(agents).toContain("## 项目目标");
     expect(agents).toContain("## 环境使用说明");
     expect(agents).toContain(".agents-env.yaml");
+    expect(agents).not.toContain("### 可用 Skills");
     expect(agents).not.toContain("memory-workflow");
     expect(agents).not.toContain("项目写入库");
-    expect(existsSync(join(cwd, ".pi/skills/memory-workflow/SKILL.md"))).toBe(false);
+    expect(existsSync(join(cwd, ".pi/skills"))).toBe(false);
   });
 
   it("2. default policy create_project creates store and reuses binding on repeat; prompts on ownership conflict", async () => {
@@ -315,7 +317,7 @@ describe("/project-env integration scenarios", () => {
 
     expect(existsSync(join(cwd, "AGENTS.md"))).toBe(true);
     expect(existsSync(join(cwd, ".agents-env.yaml"))).toBe(true);
-    expect(existsSync(join(cwd, ".pi/skills/dev-workflow/SKILL.md"))).toBe(true);
+    expect(readFileSync(join(cwd, "AGENTS.md"), "utf8")).toContain("电商订单服务");
     expect(failedRun.config.memory?.mode).toBe("create");
     expect(failedRun.config.memory?.status).toBe("failed");
     expect(failedRun.config.memory?.write_store).toBe(
@@ -356,7 +358,11 @@ describe("/project-env integration scenarios", () => {
 
   it("6. incremental update preserves human AGENTS.md, user-owned rule/skill, unknown YAML fields, and project.goal", async () => {
     const cwd = makeTempRepo();
-    writeFileSync(join(cwd, "AGENTS.md"), "# 团队手工指南\n\n务必先跑迁移脚本。\n", "utf8");
+    writeFileSync(
+      join(cwd, "AGENTS.md"),
+      "# 团队手工指南\n\n务必先跑迁移脚本。\n\n<!-- project-env:begin -->\n\n## 项目目标\n\n维护核心订单履约服务\n\n<!-- project-env:end -->\n",
+      "utf8",
+    );
     mkdirSync(join(cwd, ".pi", "rules"), { recursive: true });
     writeFileSync(
       join(cwd, ".pi", "rules", "team-custom.md"),
@@ -367,13 +373,12 @@ describe("/project-env integration scenarios", () => {
       join(cwd, ".agents-env.yaml"),
       serializeConfigYaml({
         schema_version: 1,
-        project: { id: "order-abc123", name: "order-service", goal: "维护核心订单履约服务" },
+        project: { id: "order-abc123", name: "order-service" },
         memory: { mode: "disabled", status: "disabled" },
         custom_org_flag: "preserve-me",
       }),
       "utf8",
     );
-
     const report = await runProjectEnv({
       cwd,
       userGoal: "保留现有配置，增加一条公共 API 兼容性规则",
@@ -405,8 +410,9 @@ describe("/project-env integration scenarios", () => {
       }),
     });
 
-    // project.goal must NOT be overwritten by configuration change!
-    expect(report.config.project.goal).toBe("维护核心订单履约服务");
+    // Project goal in AGENTS.md must NOT be overwritten by configuration change!
+    expect(report.projectGoal).toBe("维护核心订单履约服务");
+    expect("goal" in report.config.project).toBe(false);
     expect(report.config.custom_org_flag).toBe("preserve-me");
 
     // User-owned rule skipped & preserved, new rule created
@@ -675,7 +681,7 @@ describe("/project-env integration scenarios", () => {
     const cwd = makeTempRepo();
     writeFileSync(join(cwd, "README.md"), "# Order API\n", "utf8");
     const adapter = new FakeMemoryAdapter({
-      initialStores: [{ name: "team-shared" }],
+      initialStores: [{ name: "team-shared" }, { name: "platform-arch" }],
     });
 
     // Step 1: Init with README.md, one rule, and team-shared read-only memory
@@ -688,7 +694,7 @@ describe("/project-env integration scenarios", () => {
         project: { name: "order-api", goal_action: "set", goal: "订单网关 API" },
         knowledge: { action: "set", sources: [{ type: "repo_doc", path: "README.md" }] },
         memory: { intent: "bind", read_only_stores: ["team-shared"] },
-        skills: { enable: ["repo-docs-guide", "dev-workflow"], disable: [], custom: [] },
+        skills: { enable: [], disable: [], custom: [] },
         rules: {
           add_or_update: [
             {
@@ -704,19 +710,22 @@ describe("/project-env integration scenarios", () => {
         project_requirements: { action: "set", items: [] },
       }),
     });
-    expect(init.created).toContain(".pi/skills/repo-docs-guide/SKILL.md");
+    // No generic boilerplate skills created; only real memory-workflow Skill and requested rule
+    expect(existsSync(join(cwd, ".pi/skills/dev-workflow/SKILL.md"))).toBe(false);
+    expect(existsSync(join(cwd, ".pi/skills/repo-docs-guide/SKILL.md"))).toBe(false);
     expect(init.created).toContain(".pi/skills/memory-workflow/SKILL.md");
     expect(init.created).toContain(".pi/rules/api-rule.md");
+
+    // Project goal lives directly in AGENTS.md and NOT in .agents-env.yaml
+    expect(readFileSync(join(cwd, "AGENTS.md"), "utf8")).toContain("## 项目目标\n\n订单网关 API");
+    expect(readFileSync(join(cwd, ".agents-env.yaml"), "utf8")).not.toContain("订单网关 API");
 
     // Verify memory-workflow skill contains real executable Basic Memory CLI commands
     const memSkill = readFileSync(join(cwd, ".pi/skills/memory-workflow/SKILL.md"), "utf8");
     expect(memSkill).toContain('tool search "<关键词>" --project "team-shared" --local --json');
 
-    // Step 2: Repo gains a new doc (docs/arch.md) + plan removes api-rule.
-    // Because repo-docs-guide was NOT manually modified, it must upgrade silently with ZERO false conflicts!
-    mkdirSync(join(cwd, "docs"), { recursive: true });
-    writeFileSync(join(cwd, "docs", "arch.md"), "# Architecture\n", "utf8");
-
+    // Step 2: Bind another read-only store (platform-arch) + remove api-rule.
+    // Because memory-workflow was NOT manually modified, it must upgrade silently with ZERO false conflicts!
     const selectSpy = vi.fn(async () => undefined);
     const upgradeUi: UIHandler = {
       hasUI: true,
@@ -728,18 +737,15 @@ describe("/project-env integration scenarios", () => {
 
     const upgraded = await runProjectEnv({
       cwd,
-      userGoal: "同步新增文档 docs/arch.md 并移除旧规则 api-rule",
+      userGoal: "再接入只读库 platform-arch 并移除旧规则 api-rule",
       adapter,
       ui: upgradeUi,
       completer: staticCompleter({
-        operation_summary: "同步仓库文档并移除 api-rule",
+        operation_summary: "追加只读记忆库并移除 api-rule",
         project: { goal_action: "keep" },
-        knowledge: {
-          action: "merge",
-          sources: [{ type: "repo_doc", path: "docs/arch.md" }],
-        },
-        memory: { intent: "unspecified" },
-        skills: { enable: ["repo-docs-guide", "dev-workflow"], disable: [], custom: [] },
+        knowledge: { action: "keep", sources: [] },
+        memory: { intent: "bind", read_only_stores: ["platform-arch"] },
+        skills: { enable: [], disable: [], custom: [] },
         rules: { add_or_update: [], remove: ["api-rule"] },
         project_requirements: { action: "keep", items: [] },
       }),
@@ -748,9 +754,9 @@ describe("/project-env integration scenarios", () => {
     // Zero false conflict prompts during clean template upgrade!
     expect(selectSpy).not.toHaveBeenCalled();
     expect(upgraded.conflicts).toEqual([]);
-    expect(upgraded.updated).toContain(".pi/skills/repo-docs-guide/SKILL.md");
-    expect(readFileSync(join(cwd, ".pi/skills/repo-docs-guide/SKILL.md"), "utf8")).toContain(
-      "docs/arch.md",
+    expect(upgraded.updated).toContain(".pi/skills/memory-workflow/SKILL.md");
+    expect(readFileSync(join(cwd, ".pi/skills/memory-workflow/SKILL.md"), "utf8")).toContain(
+      '--project "platform-arch"',
     );
 
     // Rule removal actually deletes untouched template file and drops it from AGENTS.md
@@ -758,7 +764,7 @@ describe("/project-env integration scenarios", () => {
     expect(existsSync(join(cwd, ".pi/rules/api-rule.md"))).toBe(false);
     expect(readFileSync(join(cwd, "AGENTS.md"), "utf8")).not.toContain(".pi/rules/api-rule.md");
 
-    // Step 3: Verify before_agent_start runtime hook surfaces .agents-env.yaml & active memory into Pi prompt sections
+    // Step 3: Verify before_agent_start runtime hook surfaces active memory CLI bindings into Pi prompt sections
     let beforeStartHandler: ((event: any, ctx: any) => void) | undefined;
     projectEnvExtension({
       on(eventName, handler) {
@@ -772,9 +778,7 @@ describe("/project-env integration scenarios", () => {
     const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
     beforeStartHandler!(event, { cwd });
     const runtimeSection = event.systemPromptOptions.sections["project_env"];
-    expect(runtimeSection).toContain("order-api");
-    expect(runtimeSection).toContain("订单网关 API");
-    expect(runtimeSection).toContain("read_only=[team-shared]");
+    expect(runtimeSection).toContain("read_only=[team-shared, platform-arch]");
     expect(runtimeSection).toContain("tool search");
   });
 });

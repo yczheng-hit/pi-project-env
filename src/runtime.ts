@@ -5,9 +5,10 @@ import { scanRepository } from "./scanner.js";
 import { isMemoryReady } from "./templates.js";
 
 /**
- * Builds a concise runtime prompt section from `.agents-env.yaml` and `.pi/rules/*.md`
- * so Pi automatically enforces project config, memory bindings, and rule triggers
- * on every turn instead of relying on the model remembering to open `.agents-env.yaml`.
+ * Builds a lean runtime prompt section for Pi's `before_agent_start` hook.
+ * Since `AGENTS.md` (including Project Goal and Knowledge Sources) is already
+ * loaded natively by Pi, this hook only injects active runtime bindings that
+ * need operational enforcement: active memory CLI bindings and `.pi/rules/` triggers.
  */
 export function buildRuntimePromptSection(cwd: string): string | undefined {
   const configPath = join(cwd, CONFIG_FILENAME);
@@ -23,21 +24,7 @@ export function buildRuntimePromptSection(cwd: string): string | undefined {
   const config = parseConfigYaml(raw);
   if (!config || !config.project) return undefined;
 
-  const lines: string[] = [
-    `Project: ${config.project.name} (id: ${config.project.id})`,
-  ];
-  if (config.project.goal) {
-    lines.push(`Goal: ${config.project.goal}`);
-  }
-
-  const repoDocs = (config.knowledge?.sources ?? []).filter(
-    (s) => s.type !== "repo_doc" || (s.path && existsSync(join(cwd, s.path))),
-  );
-  if (repoDocs.length > 0) {
-    lines.push(
-      `Knowledge sources: ${repoDocs.map((s) => s.path ?? s.url ?? s.type).join(", ")}`,
-    );
-  }
+  const lines: string[] = [];
 
   if (isMemoryReady(config)) {
     const cli = process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN?.trim() || "basic-memory";
@@ -48,7 +35,9 @@ export function buildRuntimePromptSection(cwd: string): string | undefined {
     if (config.memory?.read_only_stores?.length) {
       memParts.push(`read_only=[${config.memory.read_only_stores.join(", ")}]`);
     }
-    lines.push(`Memory (active, adapter=${config.memory?.adapter ?? "basic-memory"}): ${memParts.join("; ")}`);
+    lines.push(
+      `Active memory (${config.memory?.adapter ?? "basic-memory"}): ${memParts.join("; ")}`,
+    );
     lines.push(
       `Memory CLI: use \`${cli} tool search "<query>" --project "<store>" --local --json\` to query${
         config.memory?.write_store
@@ -69,5 +58,6 @@ export function buildRuntimePromptSection(cwd: string): string | undefined {
     }
   }
 
+  if (lines.length === 0) return undefined;
   return lines.join("\n");
 }
