@@ -1,0 +1,363 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  CONFIG_FILENAME,
+  deriveProjectId,
+  mergeAgentsEnvConfig,
+  resolveDefaultMemoryPolicy,
+  serializeConfigYaml,
+  slugify,
+} from "./config.js";
+import { applyTemplateFile, mergeAgentsMd, writeIfChanged } from "./files.js";
+import { BasicMemoryAdapter, type MemoryAdapter } from "./memory/adapter.js";
+import { resolveMemory } from "./memory/resolver.js";
+import { generateEnvPlan, type ModelCompleter } from "./planner.js";
+import { scanRepository } from "./scanner.js";
+import {
+  getBuiltinSkillWhenToUse,
+  isMemoryReady,
+  renderAgentsManagedBlock,
+  renderCustomSkill,
+  renderDevWorkflowSkill,
+  renderMemoryWorkflowSkill,
+  renderRepoDocsSkill,
+  renderRuleMarkdown,
+  type RuleIndexEntry,
+  type SkillIndexEntry,
+} from "./templates.js";
+import type {
+  ConflictDetail,
+  ExecutionReport,
+  MemoryPolicy,
+  RepoSnapshot,
+  UIHandler,
+} from "./types.js";
+
+export interface RunProjectEnvOptions {
+  cwd: string;
+  userGoal: string;
+  completer: ModelCompleter;
+  adapter?: MemoryAdapter;
+  defaultMemoryPolicy?: MemoryPolicy;
+  ui?: UIHandler;
+}
+
+export const NOOP_UI: UIHandler = {
+  hasUI: false,
+  async input() {
+    return undefined;
+  },
+  async select() {
+    return undefined;
+  },
+  async confirm() {
+    return false;
+  },
+  notify() {},
+};
+
+function normalizeLineKey(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[\s。.,，；;：:!！?？`"'“”‘’]+/g, "");
+}
+
+function mergeRequirements(
+  existing: string[],
+  action: "keep" | "merge" | "set",
+  incoming: string[],
+): string[] {
+  if (action === "keep") {
+    return [...existing];
+  }
+  const base = action === "merge" ? [...existing] : [];
+  const seen = new Set(base.map(normalizeLineKey));
+  const merged = [...base];
+  for (const item of incoming) {
+    const key = normalizeLineKey(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item.trim());
+  }
+  return merged;
+}
+
+function computeFinalGoal(
+  snapshot: RepoSnapshot,
+  goalAction: "keep" | "set" | "clear",
+  plannedGoal?: string,
+): string {
+  const existingGoal = snapshot.existingConfig?.project?.goal ?? "";
+  if (goalAction === "clear") return "";
+  if (goalAction === "keep") return existingGoal;
+  return plannedGoal ?? existingGoal;
+}
+
+export async function runProjectEnv(options: RunProjectEnvOptions): Promise<ExecutionReport> {
+  const cwd = options.cwd;
+  const ui = options.ui ?? NOOP_UI;
+  const adapter = options.adapter ?? new BasicMemoryAdapter();
+  const defaultPolicy = resolveDefaultMemoryPolicy(options.defaultMemoryPolicy);
+
+  // 1. Scan repository current state
+  const snapshot = scanRepository(cwd);
+  const mode: "init" | "update" = snapshot.isInitialized ? "update" : "init";
+
+  // 2. Ask real LLM for structured change plan
+  const plan = await generateEnvPlan(options.userGoal, snapshot, options.completer);
+
+  // 3. Determine stable project identity & goal
+  const projectId =
+    snapshot.existingConfig?.project?.id || deriveProjectId(cwd, snapshot.gitRemote);
+  const projectName = plan.project.name || snapshot.existingConfig?.project?.name || snapshot.dirName;
+  const projectGoal = computeFinalGoal(snapshot, plan.project.goal_action, plan.project.goal);
+
+  // 4. Resolve memory backend decision
+  const memoryResult = await resolveMemory({
+    isInitialized: snapshot.isInitialized,
+    projectId,
+    projectName,
+    defaultPolicy,
+    existing: snapshot.existingConfig?.memory,
+    intent: plan.memory.intent,
+    requestedWriteStore: plan.memory.write_store,
+    requestedReadOnlyStores: plan.memory.read_only_stores,
+    adapter,
+    ui,
+  });
+
+  // 5. Merge .agents-env.yaml (preserving unrelated and unknown fields)
+  const mergedConfig = mergeAgentsEnvConfig({
+    existing: snapshot.existingConfig,
+    projectId,
+    projectName,
+    projectGoal,
+    knowledgeAction: plan.knowledge.action,
+    knowledgeSources: plan.knowledge.sources,
+    memory: memoryResult.memory,
+  });
+
+  const created: string[] = [];
+  const updated: string[] = [];
+  const preserved: string[] = [];
+  const pending: string[] = [...memoryResult.pending];
+  const warnings: string[] = [...memoryResult.warnings];
+  const conflicts: ConflictDetail[] = [];
+
+  const recordOutcome = (relPath: string, status: "created" | "updated" | "preserved") => {
+    if (status === "created") created.push(relPath);
+    else if (status === "updated") updated.push(relPath);
+    else preserved.push(relPath);
+  };
+
+  // Write .agents-env.yaml if changed
+  const yamlContent = serializeConfigYaml(mergedConfig);
+  recordOutcome(CONFIG_FILENAME, writeIfChanged(cwd, CONFIG_FILENAME, yamlContent));
+
+  // 6. Decide & materialize Skills
+  const memoryReady = isMemoryReady(mergedConfig);
+  const desiredBuiltinSkills = new Set<string>();
+
+  // Preserve already-present builtin skills unless explicitly disabled or memory disabled.
+  for (const existingSkill of snapshot.existingSkills) {
+    if (existingSkill.isTemplate) {
+      if (existingSkill.name === "memory-workflow" && !memoryReady) {
+        continue;
+      }
+      if (!plan.skills.disable.includes(existingSkill.name)) {
+        desiredBuiltinSkills.add(existingSkill.name);
+      }
+    }
+  }
+
+  for (const skillId of plan.skills.enable) {
+    if (skillId === "memory-workflow" && !memoryReady) continue;
+    if (!plan.skills.disable.includes(skillId)) {
+      desiredBuiltinSkills.add(skillId);
+    }
+  }
+
+  // Auto-enable memory-workflow when memory is ready and not explicitly disabled.
+  if (memoryReady && !plan.skills.disable.includes("memory-workflow")) {
+    desiredBuiltinSkills.add("memory-workflow");
+  }
+
+  // If repo docs exist and knowledge sources include repo_doc, ensure repo-docs-guide if requested or already present.
+  const hasRepoDocSources = (mergedConfig.knowledge?.sources ?? []).some(
+    (s) => s.type === "repo_doc" && s.path && existsSync(join(cwd, s.path)),
+  );
+  if (hasRepoDocSources && !plan.skills.disable.includes("repo-docs-guide") && !snapshot.isInitialized) {
+    desiredBuiltinSkills.add("repo-docs-guide");
+  }
+
+  const skillIndexMap = new Map<string, SkillIndexEntry>();
+
+  // Keep user-owned existing skills untouched and indexed.
+  for (const existingSkill of snapshot.existingSkills) {
+    if (!existingSkill.isTemplate) {
+      preserved.push(existingSkill.path);
+      skillIndexMap.set(existingSkill.name, {
+        name: existingSkill.name,
+        path: existingSkill.path,
+        whenToUse: existingSkill.summary || "项目自建 Skill，按其 SKILL.md 说明调用。",
+      });
+    }
+  }
+
+  // Render builtin skills
+  for (const skillId of [...desiredBuiltinSkills].sort()) {
+    const relPath = `.pi/skills/${skillId}/SKILL.md`;
+    let content: string | undefined;
+    if (skillId === "repo-docs-guide") {
+      content = renderRepoDocsSkill(snapshot.docs, mergedConfig.knowledge?.sources ?? []);
+    } else if (skillId === "dev-workflow") {
+      content = renderDevWorkflowSkill(snapshot.detectedStack);
+    } else if (skillId === "memory-workflow" && memoryReady) {
+      content = renderMemoryWorkflowSkill(mergedConfig);
+    }
+    if (!content) continue;
+
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    recordOutcome(relPath, outcome.status);
+    if (outcome.conflict) conflicts.push(outcome.conflict);
+    if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+
+    skillIndexMap.set(skillId, {
+      name: skillId,
+      path: relPath,
+      whenToUse: getBuiltinSkillWhenToUse(skillId),
+    });
+  }
+
+  // Render custom skills requested by plan
+  for (const custom of plan.skills.custom) {
+    const safeName = slugify(custom.name);
+    const relPath = `.pi/skills/${safeName}/SKILL.md`;
+    const content = renderCustomSkill(custom);
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    recordOutcome(relPath, outcome.status);
+    if (outcome.conflict) conflicts.push(outcome.conflict);
+    if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+
+    skillIndexMap.set(safeName, {
+      name: safeName,
+      path: relPath,
+      whenToUse: custom.when_to_use || custom.description,
+    });
+  }
+
+  // 7. Decide & materialize Rules
+  const ruleIndexMap = new Map<string, RuleIndexEntry>();
+
+  // Keep all existing rules indexed (user-owned or already-present templates).
+  for (const existingRule of snapshot.existingRules) {
+    ruleIndexMap.set(existingRule.name, {
+      name: existingRule.name,
+      path: existingRule.path,
+      trigger: existingRule.trigger || `涉及「${existingRule.title || existingRule.name}」相关任务`,
+    });
+    const plannedNames = new Set(plan.rules.add_or_update.map((r) => slugify(r.id)));
+    if (!plannedNames.has(existingRule.name)) {
+      preserved.push(existingRule.path);
+    }
+  }
+
+  for (const rule of plan.rules.add_or_update) {
+    const safeId = slugify(rule.id);
+    const relPath = `.pi/rules/${safeId}.md`;
+    const content = renderRuleMarkdown(rule);
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    recordOutcome(relPath, outcome.status);
+    if (outcome.conflict) conflicts.push(outcome.conflict);
+    if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+
+    // If user kept existing file or it's user-owned, preserve its trigger when known.
+    const existingRule = snapshot.existingRules.find((r) => r.name === safeId);
+    const keepExistingTrigger =
+      existingRule &&
+      (!existingRule.isTemplate ||
+        outcome.conflict?.resolution === "kept" ||
+        outcome.conflict?.resolution === "pending");
+
+    ruleIndexMap.set(safeId, {
+      name: safeId,
+      path: relPath,
+      trigger: keepExistingTrigger && existingRule.trigger ? existingRule.trigger : rule.trigger,
+    });
+  }
+
+  // 8. Render and merge AGENTS.md (explicit marker section only)
+  const mergedRequirements = mergeRequirements(
+    snapshot.existingAgentsRequirements,
+    plan.project_requirements.action,
+    plan.project_requirements.items,
+  );
+
+  const agentsManagedBlock = renderAgentsManagedBlock({
+    cwd,
+    config: mergedConfig,
+    requirements: mergedRequirements,
+    skills: [...skillIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    rules: [...ruleIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+  });
+
+  const nextAgentsMd = mergeAgentsMd(snapshot.existingAgentsMd, agentsManagedBlock);
+  recordOutcome("AGENTS.md", writeIfChanged(cwd, "AGENTS.md", nextAgentsMd));
+
+  const hasFileChanges = created.length > 0 || updated.length > 0;
+
+  return {
+    mode,
+    operationSummary: plan.operation_summary,
+    created,
+    updated,
+    preserved,
+    pending,
+    conflicts,
+    warnings,
+    memorySummary: memoryResult.summary,
+    hasFileChanges,
+    config: mergedConfig,
+  };
+}
+
+export function formatExecutionReport(report: ExecutionReport): string {
+  const lines: string[] = [
+    `## /project-env 执行完成（${report.mode === "init" ? "初始化" : "增量更新"}）`,
+    "",
+    `- 本次操作：${report.operationSummary}`,
+    `- 项目标识：\`${report.config.project.id}\`（名称：${report.config.project.name}）`,
+    `- 项目目标：${report.config.project.goal || "（未设置）"}`,
+    `- 记忆库状态：${report.memorySummary}`,
+    "",
+    `- **已创建 (${report.created.length})**：${report.created.length > 0 ? report.created.join(", ") : "无"}`,
+    `- **已更新 (${report.updated.length})**：${report.updated.length > 0 ? report.updated.join(", ") : "无"}`,
+    `- **已保留 (${report.preserved.length})**：${report.preserved.length > 0 ? report.preserved.join(", ") : "无"}`,
+    `- **待处理 (${report.pending.length})**：${report.pending.length > 0 ? "" : "无"}`,
+  ];
+
+  for (const item of report.pending) {
+    lines.push(`  - ${item}`);
+  }
+
+  if (report.warnings.length > 0) {
+    lines.push("", "### 提示与告警");
+    for (const w of report.warnings) {
+      lines.push(`- ${w}`);
+    }
+  }
+
+  if (report.conflicts.length > 0) {
+    lines.push("", "### 冲突差异详情");
+    for (const c of report.conflicts) {
+      lines.push(`- \`${c.path}\`（处理结果：${c.resolution}）`, "```diff", c.diff, "```");
+    }
+  }
+
+  if (!report.hasFileChanges) {
+    lines.push("", "> 零变更：当前环境已满足目标，未重写任何文件。");
+  }
+
+  return lines.join("\n");
+}

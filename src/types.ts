@@ -1,0 +1,132 @@
+export type MemoryPolicy = "disabled" | "create_project";
+export type MemoryMode = "disabled" | "bind" | "create";
+export type MemoryStatus = "disabled" | "ready" | "pending" | "failed" | "conflict";
+
+export interface KnowledgeSource {
+  type: string;
+  path?: string;
+  url?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface MemoryConfig {
+  mode: MemoryMode;
+  status: MemoryStatus;
+  adapter?: string;
+  write_store?: string;
+  read_only_stores?: string[];
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface ProjectConfig {
+  id: string;
+  name: string;
+  goal: string;
+  [key: string]: unknown;
+}
+
+export interface AgentsEnvConfig {
+  schema_version: number;
+  project: ProjectConfig;
+  knowledge?: {
+    sources?: KnowledgeSource[];
+    [key: string]: unknown;
+  };
+  memory?: MemoryConfig;
+  [key: string]: unknown;
+}
+
+export interface RuleSpec {
+  id: string;
+  title: string;
+  trigger: string;
+  summary: string;
+  guidelines: string[];
+}
+
+export interface CustomSkillSpec {
+  name: string;
+  description: string;
+  when_to_use: string;
+  steps: string[];
+}
+
+export interface EnvPlan {
+  operation_summary: string;
+  project: {
+    name?: string;
+    goal_action: "keep" | "set" | "clear";
+    goal?: string;
+    goal_explicitly_requested?: boolean;
+  };
+  knowledge: {
+    action: "keep" | "set" | "merge";
+    sources: KnowledgeSource[];
+  };
+  memory: {
+    intent: "unspecified" | "disable" | "bind" | "create";
+    write_store?: string;
+    read_only_stores?: string[];
+  };
+  skills: {
+    enable: string[];
+    disable: string[];
+    custom: CustomSkillSpec[];
+  };
+  rules: {
+    add_or_update: RuleSpec[];
+    remove: string[];
+  };
+  project_requirements: {
+    action: "keep" | "merge" | "set";
+    items: string[];
+  };
+}
+
+export interface RepoSnapshot {
+  cwd: string;
+  isInitialized: boolean;
+  isEmptyRepo: boolean;
+  dirName: string;
+  gitRemote?: string;
+  existingConfig?: AgentsEnvConfig;
+  existingConfigRaw?: string;
+  existingAgentsMd?: string;
+  existingAgentsRequirements: string[];
+  existingSkills: Array<{ name: string; path: string; isTemplate: boolean; summary?: string }>;
+  existingRules: Array<{ name: string; path: string; isTemplate: boolean; trigger?: string; title?: string }>;
+  docs: string[];
+  readmeExcerpt?: string;
+  detectedStack: string[];
+  manifestSummary?: string;
+}
+
+export interface UIHandler {
+  hasUI: boolean;
+  input(prompt: string, placeholder?: string): Promise<string | undefined>;
+  select(title: string, options: string[]): Promise<string | undefined>;
+  confirm(title: string, message: string): Promise<boolean>;
+  notify(message: string, level?: "info" | "warning" | "error"): void;
+}
+
+export interface ConflictDetail {
+  path: string;
+  diff: string;
+  resolution: "kept" | "overwritten" | "pending";
+}
+
+export interface ExecutionReport {
+  mode: "init" | "update";
+  operationSummary: string;
+  created: string[];
+  updated: string[];
+  preserved: string[];
+  pending: string[];
+  conflicts: ConflictDetail[];
+  warnings: string[];
+  memorySummary: string;
+  hasFileChanges: boolean;
+  config: AgentsEnvConfig;
+}

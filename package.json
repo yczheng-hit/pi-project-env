@@ -1,0 +1,30 @@
+{
+  "name": "pi-project-env",
+  "version": "0.1.0",
+  "description": "Pi Coding Agent extension providing /project-env to initialize and update AI development environments",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "project-env"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/project-env.ts"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

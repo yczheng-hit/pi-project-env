@@ -1,0 +1,265 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, relative } from "node:path";
+import { CONFIG_FILENAME, parseConfigYaml } from "./config.js";
+import type { RepoSnapshot } from "./types.js";
+
+export const TEMPLATE_MARKER_PREFIX = "<!-- project-env:template";
+
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "dist",
+  "build",
+  "target",
+  ".next",
+  ".pi",
+]);
+
+function readFileSafe(filePath: string, maxBytes = 16_384): string | undefined {
+  if (!existsSync(filePath)) return undefined;
+  try {
+    const stat = statSync(filePath);
+    if (!stat.isFile()) return undefined;
+    return readFileSync(filePath, "utf8").slice(0, maxBytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function detectGitRemote(cwd: string): string | undefined {
+  try {
+    const out = execFileSync("git", ["remote", "get-url", "origin"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function listDocFiles(cwd: string): string[] {
+  const found: string[] = [];
+  let topEntries: string[] = [];
+  try {
+    topEntries = readdirSync(cwd);
+  } catch {
+    return found;
+  }
+
+  for (const entry of topEntries) {
+    if (entry.startsWith(".") || IGNORED_DIRS.has(entry)) continue;
+    const full = join(cwd, entry);
+    try {
+      const st = statSync(full);
+      if (st.isFile() && /\.(md|mdx|rst|txt)$/i.test(entry) && entry !== "AGENTS.md") {
+        found.push(entry);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const docDir of ["docs", "doc", "documentation"]) {
+    const dirPath = join(cwd, docDir);
+    if (!existsSync(dirPath)) continue;
+    try {
+      if (!statSync(dirPath).isDirectory()) continue;
+      walkDocs(cwd, dirPath, found, 0);
+    } catch {
+      // ignore
+    }
+  }
+
+  return found.sort();
+}
+
+function walkDocs(root: string, dir: string, out: string[], depth: number): void {
+  if (depth > 3 || out.length >= 40) return;
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.startsWith(".") || IGNORED_DIRS.has(entry)) continue;
+    const full = join(dir, entry);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        walkDocs(root, full, out, depth + 1);
+      } else if (st.isFile() && /\.(md|mdx|rst|txt)$/i.test(entry)) {
+        out.push(relative(root, full).split("\\").join("/"));
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function detectStack(cwd: string): { stack: string[]; manifestSummary?: string } {
+  const stack: string[] = [];
+  const snippets: string[] = [];
+
+  const pkgRaw = readFileSafe(join(cwd, "package.json"), 4096);
+  if (pkgRaw) {
+    stack.push("Node.js/TypeScript");
+    try {
+      const pkg = JSON.parse(pkgRaw) as { name?: string; description?: string; scripts?: Record<string, string> };
+      snippets.push(
+        `package.json: name=${pkg.name ?? ""}, description=${pkg.description ?? ""}, scripts=${Object.keys(pkg.scripts ?? {}).join(",")}`,
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  const pyprojectRaw = readFileSafe(join(cwd, "pyproject.toml"), 4096);
+  if (pyprojectRaw) {
+    stack.push("Python");
+    snippets.push(`pyproject.toml:\n${pyprojectRaw.slice(0, 800)}`);
+  } else if (existsSync(join(cwd, "requirements.txt")) || existsSync(join(cwd, "setup.py"))) {
+    stack.push("Python");
+  }
+
+  if (existsSync(join(cwd, "go.mod"))) {
+    stack.push("Go");
+    const goMod = readFileSafe(join(cwd, "go.mod"), 1024);
+    if (goMod) snippets.push(`go.mod:\n${goMod.slice(0, 400)}`);
+  }
+
+  if (existsSync(join(cwd, "Cargo.toml"))) {
+    stack.push("Rust");
+  }
+
+  if (existsSync(join(cwd, "pom.xml")) || existsSync(join(cwd, "build.gradle"))) {
+    stack.push("Java");
+  }
+
+  return {
+    stack,
+    manifestSummary: snippets.length > 0 ? snippets.join("\n\n") : undefined,
+  };
+}
+
+function parseExistingRequirements(agentsMd?: string): string[] {
+  if (!agentsMd) return [];
+  const match = agentsMd.match(/##\s+项目专属要求\s*\n([\s\S]*?)(?=\n##\s+|\n<!--\s*project-env:end\s*-->|$)/);
+  if (!match) return [];
+  return match[1]
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("- "))
+    .map((line) => line.slice(2).trim())
+    .filter((line) => line.length > 0 && !line.startsWith("项目目标以 `.agents-env.yaml`"));
+}
+
+function parseFrontmatterField(content: string, field: string): string | undefined {
+  const fmMatch = content.match(/^---\n([\s\S]*?)\n---/);
+  if (!fmMatch) return undefined;
+  const line = fmMatch[1]
+    .split("\n")
+    .find((l) => l.trim().startsWith(`${field}:`));
+  if (!line) return undefined;
+  return line
+    .slice(line.indexOf(":") + 1)
+    .trim()
+    .replace(/^["']|["']$/g, "");
+}
+
+function scanExistingSkills(cwd: string): RepoSnapshot["existingSkills"] {
+  const skillsDir = join(cwd, ".pi", "skills");
+  if (!existsSync(skillsDir)) return [];
+  const results: RepoSnapshot["existingSkills"] = [];
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(skillsDir);
+  } catch {
+    return results;
+  }
+  for (const name of entries.sort()) {
+    const skillFile = join(skillsDir, name, "SKILL.md");
+    const content = readFileSafe(skillFile, 8192);
+    if (content === undefined) continue;
+    const summary = parseFrontmatterField(content, "description");
+    results.push({
+      name,
+      path: `.pi/skills/${name}/SKILL.md`,
+      isTemplate: content.includes(TEMPLATE_MARKER_PREFIX),
+      summary,
+    });
+  }
+  return results;
+}
+
+function scanExistingRules(cwd: string): RepoSnapshot["existingRules"] {
+  const rulesDir = join(cwd, ".pi", "rules");
+  if (!existsSync(rulesDir)) return [];
+  const results: RepoSnapshot["existingRules"] = [];
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(rulesDir);
+  } catch {
+    return results;
+  }
+  for (const file of entries.sort()) {
+    if (!file.endsWith(".md")) continue;
+    const full = join(rulesDir, file);
+    const content = readFileSafe(full, 8192);
+    if (content === undefined) continue;
+    const name = file.replace(/\.md$/, "");
+    const titleMatch = content.match(/^#\s+(.+)$/m);
+    const triggerMatch = content.match(/^-\s*触发条件[:：]\s*(.+)$/m);
+    results.push({
+      name,
+      path: `.pi/rules/${file}`,
+      isTemplate: content.includes(TEMPLATE_MARKER_PREFIX),
+      title: titleMatch?.[1]?.trim(),
+      trigger: triggerMatch?.[1]?.trim(),
+    });
+  }
+  return results;
+}
+
+export function scanRepository(cwd: string): RepoSnapshot {
+  const configPath = join(cwd, CONFIG_FILENAME);
+  const existingConfigRaw = readFileSafe(configPath, 65_536);
+  const existingConfig = existingConfigRaw ? parseConfigYaml(existingConfigRaw) : undefined;
+  const existingAgentsMd = readFileSafe(join(cwd, "AGENTS.md"), 65_536);
+
+  const docs = listDocFiles(cwd);
+  const readmeFile = docs.find((d) => /^readme(\.[a-z0-9]+)?$/i.test(d));
+  const readmeExcerpt = readmeFile ? readFileSafe(join(cwd, readmeFile), 3000) : undefined;
+  const { stack, manifestSummary } = detectStack(cwd);
+
+  let topVisibleEntries: string[] = [];
+  try {
+    topVisibleEntries = readdirSync(cwd).filter((e) => e !== ".git");
+  } catch {
+    topVisibleEntries = [];
+  }
+
+  return {
+    cwd,
+    isInitialized: Boolean(existingConfig),
+    isEmptyRepo: topVisibleEntries.length === 0,
+    dirName: basename(cwd),
+    gitRemote: detectGitRemote(cwd),
+    existingConfig,
+    existingConfigRaw,
+    existingAgentsMd,
+    existingAgentsRequirements: parseExistingRequirements(existingAgentsMd),
+    existingSkills: scanExistingSkills(cwd),
+    existingRules: scanExistingRules(cwd),
+    docs,
+    readmeExcerpt,
+    detectedStack: stack,
+    manifestSummary,
+  };
+}
