@@ -1,0 +1,13 @@
+schema_version: 1
+project:
+  id: project-env-c9abef
+  name: pi-project-env
+knowledge:
+  sources:
+    - type: repo_doc
+      path: README.md
+      description: 项目说明与功能特性文档
+memory:
+  mode: disabled
+  status: disabled
+  adapter: basic-memory
