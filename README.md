@@ -14,6 +14,11 @@
   - `.pi/skills/<skill-name>/SKILL.md`（默认允许为空，不强塞泛化样板 Skill；仅在记忆库就绪时自动生成绑定真实 Basic Memory 命令的 `memory-workflow`，或按用户明确要求生成项目专属流程 Skill；带内联短签名标记以零误报区分正常升级与人工修改冲突，停用/禁用记忆库时自动清理未改动文件）
   - `.pi/rules/<rule-name>.md`（在 `AGENTS.md` 与运行时上下文中以「触发条件 + 存在路径」索引，支持 `rules.remove` 安全移除）
 - **子目录 / 子项目支持**：在 monorepo 或嵌套子目录中声明为子项目时，自动向上探测最近父项目并写入相对路径 `project.parent`（未探测到则写 `auto` 并在 `AGENTS.md` 写入逐级向上查找指引）；`AGENTS.md` 仅输出精简的 `## 父项目关系`（不重复 Pi 原生已自动加载的上级 `AGENTS.md`），同时 `before_agent_start` 会把父项目 `.pi/rules/*.md` 换算为相对当前子目录的可读路径合并注入（同名规则子覆盖父）。
+- **旁路 Skill/Rule 自动洞察与人工逐个拍板（零主线上下文污染）**：
+  - 仅在已执行过 `/project-env` 初始化（存在 `.agents-env.yaml`）的项目中生效，未初始化项目完全静默；
+  - 每次回复结束后（`agent_settled`）通过零成本预筛 + 独立旁路模型判断是否值得新增/更新 Skill 或 Rule；有高价值沉淀时通过 `pi.appendEntry` + `pi.registerEntryRenderer` 在回复下方插入紧凑建议卡片（含更新方案与验证方案）并在编辑框上方显示待办提示条，**0 token 进入主线 LLM 上下文**；
+  - 支持 `/project-env auto off` / `auto on` / `status` / `apply` / `dismiss` 随时开关与处理；
+  - 所有 Skill / Rule 的新增与修改均实行**逐个确认拍板**（展示原因、完整内容或 unified diff、验证方案），落盘后自动运行基础验证并 `ctx.reload()`；同时通过 `tool_call` 硬门禁拦截 AI 绕过确认直接修改 `.pi/skills/` 或 `.pi/rules/`。
 - **记忆库五分支管理（真实 Basic Memory 1.1+ 适配）**：明确禁用（不删后端数据）、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复。
 - **重复运行零变更**：同一目标、同一仓库状态连续执行两次，第二次报告零变更且不重写文件。
 ## 安装

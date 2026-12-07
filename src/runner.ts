@@ -36,6 +36,8 @@ export interface RunProjectEnvOptions {
   adapter?: MemoryAdapter;
   defaultMemoryPolicy?: MemoryPolicy;
   ui?: UIHandler;
+  /** Require per-item human approval (proposal + diff + verification plan) before writing Skills or Rules in UI mode. */
+  confirmArtifacts?: boolean;
 }
 
 export const NOOP_UI: UIHandler = {
@@ -184,10 +186,13 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const warnings: string[] = [...subprojectWarnings, ...memoryResult.warnings];
   const conflicts: ConflictDetail[] = [];
 
-  const recordOutcome = (relPath: string, status: "created" | "updated" | "preserved") => {
+  const recordOutcome = (
+    relPath: string,
+    status: "created" | "updated" | "preserved" | "skipped",
+  ) => {
     if (status === "created") created.push(relPath);
     else if (status === "updated") updated.push(relPath);
-    else preserved.push(relPath);
+    else if (status === "preserved") preserved.push(relPath);
   };
 
   // Write .agents-env.yaml if changed
@@ -232,10 +237,17 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const cliBinHint = process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN?.trim() || "basic-memory";
 
   // Materialize memory-workflow only when memory is ready and not explicitly disabled.
+  const requireApproval = options.confirmArtifacts === true;
+
+  // Materialize memory-workflow only when memory is ready and not explicitly disabled.
   if (memoryReady && !disabledSkills.has("memory-workflow")) {
     const relPath = ".pi/skills/memory-workflow/SKILL.md";
     const content = renderMemoryWorkflowSkill(mergedConfig, cliBinHint);
-    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
+      requireApproval,
+      reason: "项目记忆库已就绪，需要配套可执行的记忆库检索/写入 Skill",
+      verificationPlan: "重载后确认 /skill:memory-workflow 可见并验证其中的 basic-memory 命令参数",
+    });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
@@ -247,7 +259,11 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     if (disabledSkills.has(safeName)) continue;
     const relPath = `.pi/skills/${safeName}/SKILL.md`;
     const content = renderCustomSkill(custom);
-    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
+      requireApproval,
+      reason: custom.description,
+      verificationPlan: `重载后确认 /skill:${safeName} 出现在可用列表并试跑核心步骤`,
+    });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
@@ -294,10 +310,18 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     if (removedRuleIds.has(safeId)) continue;
     const relPath = `.pi/rules/${safeId}.md`;
     const content = renderRuleMarkdown(rule);
-    const outcome = await applyTemplateFile(cwd, relPath, content, ui);
+    const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
+      requireApproval,
+      reason: rule.summary,
+      verificationPlan: `校验 ${relPath} 触发条件与 AGENTS.md 索引路径，下次触发「${rule.trigger}」时核对规则生效`,
+    });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+
+    if (outcome.status === "skipped") {
+      continue;
+    }
 
     const existingRule = snapshot.existingRules.find((r) => r.name === safeId);
     const keepExistingTrigger =

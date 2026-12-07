@@ -1,9 +1,34 @@
+import {
+  applySuggestionsOneByOne,
+  evaluateTurnForSuggestions,
+  extractLatestTurnDigest,
+  formatSuggestionCardLines,
+  isProtectedSkillOrRulePath,
+  shouldInspectTurn,
+  type SessionBranchEntryLike,
+} from "../src/advisor.js";
+import { isAutoUpdateEnabled, setAutoUpdateEnabled } from "../src/config.js";
 import type { ModelCompleter } from "../src/planner.js";
 import { formatExecutionReport, runProjectEnv } from "../src/runner.js";
 import { buildRuntimePromptSection } from "../src/runtime.js";
-import type { UIHandler } from "../src/types.js";
+import { scanRepository } from "../src/scanner.js";
+import type { SuggestionItem, UIHandler } from "../src/types.js";
 
 const EMPTY_PROMPT_QUESTION = "你希望为这个项目创建或更新什么样的 AI 开发环境？";
+const ENTRY_SUGGESTION = "project-env-suggestion";
+const ENTRY_CARD = "project-env-card";
+const ENTRY_QUEUE = "project-env-queue";
+const WIDGET_KEY = "project-env-advisor";
+
+const WRITE_TOOL_NAMES = new Set([
+  "write",
+  "edit",
+  "replace",
+  "replace_match",
+  "insert",
+  "move",
+  "copy",
+]);
 
 interface PiTextBlock {
   type: string;
@@ -33,6 +58,17 @@ interface PiUIContext {
   select(title: string, options: string[]): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   notify(message: string, type?: "info" | "warning" | "error"): void;
+  setWidget?(key: string, content: string[] | undefined): void;
+}
+
+interface PiSessionEntry extends SessionBranchEntryLike {
+  customType?: string;
+  data?: unknown;
+}
+
+interface PiSessionManager {
+  getEntries?(): PiSessionEntry[];
+  getBranch?(): PiSessionEntry[];
 }
 
 interface PiExtensionContext {
@@ -42,6 +78,7 @@ interface PiExtensionContext {
   ui: PiUIContext;
   model: unknown | undefined;
   modelRegistry: PiModelRegistry;
+  sessionManager?: PiSessionManager;
   signal?: AbortSignal;
 }
 
@@ -56,11 +93,53 @@ interface PiBeforeAgentStartEvent {
   };
 }
 
+interface PiAgentSettledEvent {
+  aborted?: boolean;
+}
+
+interface PiToolCallEvent {
+  toolName?: string;
+  input?: Record<string, unknown>;
+}
+
+interface PiThemeLike {
+  fg(color: string, text: string): string;
+}
+
+interface PiEntryRenderComponent {
+  render(width: number): readonly string[];
+  invalidate(): void;
+}
+
 interface PiExtensionAPI {
   on?(
     event: "before_agent_start",
     handler: (event: PiBeforeAgentStartEvent, ctx: PiExtensionContext) => Promise<void> | void,
   ): void;
+  on?(
+    event: "session_start",
+    handler: (event: unknown, ctx: PiExtensionContext) => Promise<void> | void,
+  ): void;
+  on?(
+    event: "agent_settled",
+    handler: (event: PiAgentSettledEvent, ctx: PiExtensionContext) => Promise<void> | void,
+  ): void;
+  on?(
+    event: "tool_call",
+    handler: (
+      event: PiToolCallEvent,
+      ctx: PiExtensionContext,
+    ) => Promise<{ block?: boolean; reason?: string } | undefined> | { block?: boolean; reason?: string } | undefined,
+  ): void;
+  registerEntryRenderer?<T = unknown>(
+    customType: string,
+    renderer: (
+      entry: { data?: T },
+      options: { expanded: boolean },
+      theme: PiThemeLike,
+    ) => PiEntryRenderComponent | undefined,
+  ): void;
+  appendEntry?<T = unknown>(customType: string, data?: T): void;
   registerCommand(
     name: string,
     options: {
@@ -82,7 +161,65 @@ interface PiExtensionAPI {
   ): void;
 }
 
-function createPiModelCompleter(ctx: PiExtensionCommandContext): ModelCompleter {
+interface CardEntryData {
+  title: string;
+  lines: string[];
+}
+
+interface QueueEntryData {
+  items: SuggestionItem[];
+}
+
+function charDisplayWidth(ch: string): number {
+  const code = ch.codePointAt(0) ?? 0;
+  return code > 0x7f ? 2 : 1;
+}
+
+function wrapPlainLine(line: string, maxWidth: number): string[] {
+  const limit = Math.max(16, maxWidth);
+  if (!line) return [""];
+  const out: string[] = [];
+  let cur = "";
+  let curW = 0;
+  for (const ch of line) {
+    const w = charDisplayWidth(ch);
+    if (curW + w > limit && cur.length > 0) {
+      out.push(cur);
+      cur = ch;
+      curW = w;
+    } else {
+      cur += ch;
+      curW += w;
+    }
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+function createCardComponent(
+  title: string,
+  bodyLines: string[],
+  theme: PiThemeLike,
+): PiEntryRenderComponent {
+  return {
+    render(width: number): readonly string[] {
+      const innerWidth = Math.max(20, width - 2);
+      const rendered: string[] = [];
+      for (const wrapped of wrapPlainLine(title, innerWidth)) {
+        rendered.push(` ${theme.fg("accent", wrapped)}`);
+      }
+      for (const line of bodyLines) {
+        for (const wrapped of wrapPlainLine(line, innerWidth)) {
+          rendered.push(` ${theme.fg("dim", wrapped)}`);
+        }
+      }
+      return rendered;
+    },
+    invalidate() {},
+  };
+}
+
+function createPiModelCompleter(ctx: PiExtensionContext): ModelCompleter {
   return {
     async complete(systemPrompt: string, userPrompt: string): Promise<string> {
       const model = ctx.model ?? ctx.modelRegistry.getAvailable()[0];
@@ -123,7 +260,7 @@ function createPiModelCompleter(ctx: PiExtensionCommandContext): ModelCompleter 
   };
 }
 
-function createUIHandler(ctx: PiExtensionCommandContext): UIHandler {
+function createUIHandler(ctx: PiExtensionContext): UIHandler {
   return {
     hasUI: ctx.hasUI,
     input: (prompt, placeholder) => ctx.ui.input(prompt, placeholder),
@@ -134,8 +271,82 @@ function createUIHandler(ctx: PiExtensionCommandContext): UIHandler {
 }
 
 export default function projectEnvExtension(pi: PiExtensionAPI): void {
-  // Runtime bridge: automatically surface .agents-env.yaml, active memory bindings,
-  // and .pi/rules/ triggers into Pi's structured prompt sections on each agent start.
+  let pendingSuggestions: SuggestionItem[] = [];
+  let lastEvaluatedTurnKey: string | undefined;
+
+  const syncWidget = (ctx: PiExtensionContext) => {
+    if (!ctx.hasUI || !ctx.ui.setWidget) return;
+    if (pendingSuggestions.length === 0) {
+      ctx.ui.setWidget(WIDGET_KEY, undefined);
+      return;
+    }
+    const labels = pendingSuggestions.map((s) => s.targetPath).join(", ");
+    ctx.ui.setWidget(WIDGET_KEY, [
+      `[project-env] ${pendingSuggestions.length} 条待确认建议 (${labels}) — /project-env apply 逐个确认 · /project-env dismiss 忽略`,
+    ]);
+  };
+
+  const persistQueue = (items: SuggestionItem[]) => {
+    pendingSuggestions = items;
+    pi.appendEntry?.<QueueEntryData>(ENTRY_QUEUE, { items });
+  };
+
+  // Show user-facing output WITHOUT polluting main LLM context in interactive mode (CustomEntry).
+  // In non-interactive print/json mode, fall back to sendMessage so automated runs can read the report.
+  const displayOutput = (
+    ctx: PiExtensionContext,
+    title: string,
+    markdownContent: string,
+    customType: string,
+    details?: unknown,
+  ) => {
+    if (ctx.hasUI && pi.appendEntry && pi.registerEntryRenderer) {
+      pi.appendEntry<CardEntryData>(ENTRY_CARD, {
+        title,
+        lines: markdownContent.split("\n"),
+      });
+      return;
+    }
+    pi.sendMessage(
+      {
+        customType,
+        content: markdownContent,
+        display: true,
+        ...(details !== undefined ? { details } : {}),
+      },
+      { triggerTurn: false },
+    );
+  };
+
+  // Register CustomEntry renderers (never participate in LLM context -> 0 extra tokens in main chat!)
+  pi.registerEntryRenderer?.<CardEntryData>(ENTRY_SUGGESTION, (entry, _opts, theme) => {
+    const data = entry.data;
+    if (!data) return undefined;
+    return createCardComponent(data.title, data.lines, theme);
+  });
+
+  pi.registerEntryRenderer?.<CardEntryData>(ENTRY_CARD, (entry, _opts, theme) => {
+    const data = entry.data;
+    if (!data) return undefined;
+    return createCardComponent(data.title, data.lines, theme);
+  });
+
+  // Restore pending suggestions across /reload or session resume
+  pi.on?.("session_start", (_event, ctx) => {
+    pendingSuggestions = [];
+    const entries = ctx.sessionManager?.getEntries?.() ?? [];
+    for (const entry of entries) {
+      if (entry.type === "custom" && entry.customType === ENTRY_QUEUE && entry.data) {
+        const data = entry.data as Partial<QueueEntryData>;
+        if (Array.isArray(data.items)) {
+          pendingSuggestions = data.items;
+        }
+      }
+    }
+    syncWidget(ctx);
+  });
+
+  // Runtime bridge: surface active memory bindings and .pi/rules/ (including parent project rules)
   pi.on?.("before_agent_start", (event, ctx) => {
     const section = buildRuntimePromptSection(ctx.cwd);
     if (!section || !event.systemPromptOptions) return;
@@ -145,13 +356,187 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
     event.systemPromptOptions.sections["project_env"] = section;
   });
 
+  // Hard gate: any direct tool write/edit to .pi/skills/** or .pi/rules/** requires explicit human approval
+  pi.on?.("tool_call", async (event, ctx) => {
+    const toolName = event.toolName ?? "";
+    if (!WRITE_TOOL_NAMES.has(toolName)) return undefined;
+    if (!isAutoUpdateEnabled(ctx.cwd).initialized) return undefined;
+
+    const rawPath =
+      typeof event.input?.path === "string" ? event.input.path : undefined;
+    const protectedRel = isProtectedSkillOrRulePath(ctx.cwd, rawPath);
+    if (!protectedRel) return undefined;
+
+    if (!ctx.hasUI) {
+      return {
+        block: true,
+        reason: `禁止未经人工确认直接修改 ${protectedRel}。请先输出修改建议与验证方案，由人工确认后再执行。`,
+      };
+    }
+
+    const preview =
+      typeof event.input?.content === "string"
+        ? event.input.content.slice(0, 400)
+        : typeof event.input?.text === "string"
+          ? event.input.text.slice(0, 400)
+          : "";
+    const message = preview
+      ? `AI 试图通过 ${toolName} 直接修改 ${protectedRel}：\n\n${preview}\n\n是否批准此次修改？`
+      : `AI 试图通过 ${toolName} 直接修改 ${protectedRel}，是否批准？`;
+    const ok = await ctx.ui.confirm(`人工拍板：允许修改 ${protectedRel}？`, message);
+    if (!ok) {
+      return {
+        block: true,
+        reason: `用户拒绝直接修改 ${protectedRel}。请先给出具体的修改建议、改动差异和验证方案，待用户确认拍板后再修改。`,
+      };
+    }
+    return undefined;
+  });
+
+  // Post-reply side-channel advisor (0 main LLM context tokens!)
+  pi.on?.("agent_settled", async (event, ctx) => {
+    if (event?.aborted) return;
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    const digest = extractLatestTurnDigest(branch);
+    if (!digest || digest.turnKey === lastEvaluatedTurnKey) return;
+    if (!shouldInspectTurn(ctx.cwd, digest)) return;
+
+    lastEvaluatedTurnKey = digest.turnKey;
+
+    try {
+      const snapshot = scanRepository(ctx.cwd);
+      const items = await evaluateTurnForSuggestions(
+        digest,
+        snapshot,
+        createPiModelCompleter(ctx),
+      );
+      if (items.length === 0) return;
+
+      // Merge into pending queue (dedupe by item id)
+      const byId = new Map(pendingSuggestions.map((s) => [s.id, s]));
+      for (const item of items) {
+        byId.set(item.id, item);
+      }
+      persistQueue([...byId.values()]);
+
+      const cardLines = formatSuggestionCardLines(items);
+      if (pi.appendEntry && pi.registerEntryRenderer) {
+        pi.appendEntry<CardEntryData>(ENTRY_SUGGESTION, {
+          title: "[project-env] Skill / Rule 更新建议（旁路提示，不占主线上下文）",
+          lines: cardLines,
+        });
+      } else if (ctx.hasUI) {
+        ctx.ui.notify(cardLines.join("\n"), "info");
+      }
+      syncWidget(ctx);
+    } catch {
+      // Side-channel advisor errors must never disturb the main session.
+    }
+  });
+
   pi.registerCommand("project-env", {
     description:
-      "根据自然语言目标初始化或增量更新当前项目的 AI 开发环境（AGENTS.md、.agents-env.yaml、Skills、Rules 与记忆库）",
+      "初始化/更新项目 AI 开发环境，或管理旁路 Skill/Rule 自动建议（auto on|off、status、apply、dismiss）",
     handler: async (args, ctx) => {
       await ctx.waitForIdle();
 
-      let userGoal = args.trim();
+      const trimmed = args.trim();
+      const lower = trimmed.toLowerCase();
+
+      // Subcommand: /project-env auto on | off
+      if (lower === "auto off" || lower === "auto on") {
+        const enable = lower === "auto on";
+        const ok = setAutoUpdateEnabled(ctx.cwd, enable);
+        if (!ok) {
+          const msg = "当前项目尚未通过 /project-env 初始化（缺少 .agents-env.yaml），自动建议默认未开启。";
+          displayOutput(ctx, "[project-env]", msg, "project-env-status");
+          if (ctx.hasUI) ctx.ui.notify(msg, "warning");
+          return;
+        }
+        const msg = enable
+          ? "已开启当前项目的自动 Skill/Rule 更新建议（写入 .agents-env.yaml: auto_update: true）。"
+          : "已关闭当前项目的自动 Skill/Rule 更新建议（写入 .agents-env.yaml: auto_update: false）。";
+        displayOutput(ctx, "[project-env]", msg, "project-env-status");
+        if (ctx.hasUI) ctx.ui.notify(msg, "info");
+        return;
+      }
+
+      // Subcommand: /project-env status
+      if (lower === "status") {
+        const gate = isAutoUpdateEnabled(ctx.cwd);
+        const lines = [
+          `- 项目初始化状态：${gate.initialized ? "已初始化（存在 .agents-env.yaml）" : "未初始化（自动建议未开启）"}`,
+          `- 自动 Skill/Rule 建议：${gate.enabled ? "已开启（可用 /project-env auto off 关闭）" : "已关闭（可用 /project-env auto on 开启）"}`,
+          `- 待确认建议队列：${pendingSuggestions.length} 条`,
+          ...pendingSuggestions.map(
+            (s, idx) => `  ${idx + 1}. [${s.action === "create" ? "新增" : "更新"}] ${s.targetPath} — ${s.reason}`,
+          ),
+        ];
+        displayOutput(ctx, "[project-env] 状态", lines.join("\n"), "project-env-status");
+        return;
+      }
+
+      // Subcommand: /project-env dismiss
+      if (lower === "dismiss") {
+        const count = pendingSuggestions.length;
+        persistQueue([]);
+        syncWidget(ctx);
+        const msg = count > 0 ? `已忽略并清空 ${count} 条待确认建议。` : "当前没有待确认建议。";
+        displayOutput(ctx, "[project-env]", msg, "project-env-status");
+        if (ctx.hasUI) ctx.ui.notify(msg, "info");
+        return;
+      }
+
+      // Subcommand: /project-env apply (one-by-one human approval + verification)
+      if (lower === "apply") {
+        if (pendingSuggestions.length === 0) {
+          const msg = "当前没有待确认的 Skill/Rule 更新建议。";
+          displayOutput(ctx, "[project-env]", msg, "project-env-status");
+          if (ctx.hasUI) ctx.ui.notify(msg, "info");
+          return;
+        }
+
+        const itemsToReview = [...pendingSuggestions];
+        const result = await applySuggestionsOneByOne(
+          ctx.cwd,
+          itemsToReview,
+          createUIHandler(ctx),
+        );
+
+        persistQueue([]);
+        syncWidget(ctx);
+
+        const reportLines: string[] = [
+          `- 已批准写入 (${result.applied.length})：${result.applied.length > 0 ? result.applied.join(", ") : "无"}`,
+          `- 已跳过 (${result.skipped.length})：${result.skipped.length > 0 ? result.skipped.join(", ") : "无"}`,
+        ];
+        for (const v of result.verifications) {
+          reportLines.push(
+            `- 验证 ${v.targetPath}：${v.ok ? "通过" : "存在问题"}（${v.checks.join("；")}）`,
+          );
+          for (const issue of v.issues) {
+            reportLines.push(`  - ⚠ ${issue}`);
+          }
+          reportLines.push(`  - 后续场景验证：${v.manualCheck}`);
+        }
+
+        displayOutput(
+          ctx,
+          "[project-env] 建议审批与验证结果",
+          reportLines.join("\n"),
+          "project-env-apply",
+          result,
+        );
+
+        if (result.hasFileChanges && ctx.hasUI) {
+          await ctx.reload();
+          return;
+        }
+        return;
+      }
+
+      // Standard /project-env <natural language goal>
+      let userGoal = trimmed;
       if (!userGoal) {
         if (!ctx.hasUI) {
           pi.sendMessage(
@@ -186,25 +571,25 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
           userGoal,
           completer: createPiModelCompleter(ctx),
           ui: createUIHandler(ctx),
+          // Interactive runs enforce per-item approval before adding/updating Skills or Rules.
+          confirmArtifacts: ctx.hasUI,
         });
 
         const formatted = formatExecutionReport(report);
-        pi.sendMessage(
+        displayOutput(
+          ctx,
+          `[project-env] 执行完成（${report.mode === "init" ? "初始化" : "增量更新"}）`,
+          formatted,
+          "project-env-report",
           {
-            customType: "project-env-report",
-            content: formatted,
-            display: true,
-            details: {
-              mode: report.mode,
-              created: report.created,
-              updated: report.updated,
-              removed: report.removed,
-              preserved: report.preserved,
-              pending: report.pending,
-              hasFileChanges: report.hasFileChanges,
-            },
+            mode: report.mode,
+            created: report.created,
+            updated: report.updated,
+            removed: report.removed,
+            preserved: report.preserved,
+            pending: report.pending,
+            hasFileChanges: report.hasFileChanges,
           },
-          { triggerTurn: false },
         );
 
         if (ctx.hasUI) {
@@ -214,21 +599,17 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
           ctx.ui.notify(summary, report.pending.length > 0 ? "warning" : "info");
         }
 
-        // Reload Pi resources (AGENTS.md, .pi/skills/) in interactive/RPC sessions
-        // when files actually changed. Non-interactive print/json runs exit right away.
         if (report.hasFileChanges && ctx.hasUI) {
           await ctx.reload();
           return;
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        pi.sendMessage(
-          {
-            customType: "project-env-error",
-            content: `## /project-env 执行失败\n\n${message}`,
-            display: true,
-          },
-          { triggerTurn: false },
+        displayOutput(
+          ctx,
+          "[project-env] 执行失败",
+          `## /project-env 执行失败\n\n${message}`,
+          "project-env-error",
         );
         if (ctx.hasUI) {
           ctx.ui.notify(`/project-env 失败：${message}`, "error");

@@ -82,17 +82,23 @@ export function createLineDiff(relPath: string, current: string, incoming: strin
 }
 
 export interface WriteOutcome {
-  status: "created" | "updated" | "preserved";
+  status: "created" | "updated" | "preserved" | "skipped";
   conflict?: ConflictDetail;
   pendingMessage?: string;
 }
 
+export interface ApplyTemplateOptions {
+  /** When true and UI is available, require explicit per-item human approval before creating or updating. */
+  requireApproval?: boolean;
+  reason?: string;
+  verificationPlan?: string;
+}
+
 /**
  * Writes a template-managed Skill or Rule file safely without an external hash table:
- * - Missing file -> create
  * - Byte-identical content -> zero-change preserve
  * - User-owned file (no explicit template marker) -> skip & preserve
- * - Untouched template (inline signature matches body) -> safe silent update (no false-positive conflict!)
+ * - Missing file or untouched template -> when requireApproval && ui.hasUI, show proposal + diff + verification plan for per-item approval; otherwise write cleanly without false conflict
  * - Manually modified template (inline signature mismatch) -> show diff, keep current file by default, let user choose
  */
 export async function applyTemplateFile(
@@ -100,9 +106,26 @@ export async function applyTemplateFile(
   relPath: string,
   nextContent: string,
   ui: UIHandler,
+  options: ApplyTemplateOptions = {},
 ): Promise<WriteOutcome> {
   const absPath = join(cwd, relPath);
   if (!existsSync(absPath)) {
+    if (options.requireApproval && ui.hasUI) {
+      const proposal = [
+        `建议新增：${relPath}`,
+        ...(options.reason ? [`原因：${options.reason}`] : []),
+        ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
+        "",
+        nextContent,
+      ].join("\n");
+      ui.notify(proposal, "info");
+      const optApprove = `批准新增 ${relPath}`;
+      const optSkip = `跳过 ${relPath}`;
+      const choice = await ui.select(`请确认是否新增 ${relPath}：`, [optApprove, optSkip]);
+      if (choice !== optApprove) {
+        return { status: "skipped" };
+      }
+    }
     mkdirSync(dirname(absPath), { recursive: true });
     writeFileSync(absPath, nextContent, "utf8");
     return { status: "created" };
@@ -120,8 +143,25 @@ export async function applyTemplateFile(
     return { status: "preserved" };
   }
 
-  // Untouched plugin template: normal config/template upgrade updates cleanly without false conflict.
+  // Untouched plugin template: normal config/template upgrade (ask approval if requested, never flag false conflict).
   if (kind === "untouched_template") {
+    if (options.requireApproval && ui.hasUI) {
+      const diff = createLineDiff(relPath, current, nextContent);
+      const proposal = [
+        `建议更新：${relPath}`,
+        ...(options.reason ? [`原因：${options.reason}`] : []),
+        ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
+        "",
+        diff,
+      ].join("\n");
+      ui.notify(proposal, "info");
+      const optApprove = `批准更新 ${relPath}`;
+      const optSkip = `跳过 ${relPath}`;
+      const choice = await ui.select(`请确认是否更新 ${relPath}：`, [optApprove, optSkip]);
+      if (choice !== optApprove) {
+        return { status: "preserved" };
+      }
+    }
     writeFileSync(absPath, nextContent, "utf8");
     return { status: "updated" };
   }

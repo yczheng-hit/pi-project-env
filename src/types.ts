@@ -44,6 +44,7 @@ export interface AgentsEnvConfig {
     [key: string]: unknown;
   };
   memory?: MemoryConfig;
+  auto_update?: boolean;
   [key: string]: unknown;
 }
 
@@ -144,4 +145,38 @@ export interface ExecutionReport {
   memorySummary: string;
   hasFileChanges: boolean;
   config: AgentsEnvConfig;
+}
+
+export interface TurnToolSummary {
+  name: string;
+  target?: string;
+  isError?: boolean;
+  preview?: string;
+}
+
+export interface TurnDigest {
+  turnKey: string;
+  userPrompt: string;
+  assistantReply: string;
+  tools: TurnToolSummary[];
+}
+
+export interface SuggestionItem {
+  id: string;
+  kind: "skill" | "rule";
+  action: "create" | "update";
+  targetPath: string;
+  reason: string;
+  updatePlan: string;
+  verificationPlan: string;
+  ruleSpec?: RuleSpec;
+  skillSpec?: CustomSkillSpec;
+}
+
+export interface VerificationResult {
+  targetPath: string;
+  ok: boolean;
+  checks: string[];
+  issues: string[];
+  manualCheck: string;
 }

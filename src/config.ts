@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import YAML from "yaml";
@@ -193,4 +193,36 @@ export function mergeAgentsEnvConfig(input: MergeConfigInput): AgentsEnvConfig {
   result.memory = cleanMemory;
 
   return result;
+}
+
+/**
+ * Auto-update suggestions are active ONLY in repositories initialized via `/project-env`
+ * (i.e. `.agents-env.yaml` exists) and not explicitly disabled (`auto_update: false`).
+ */
+export function isAutoUpdateEnabled(cwd: string): { initialized: boolean; enabled: boolean } {
+  const configPath = join(cwd, CONFIG_FILENAME);
+  if (!existsSync(configPath)) {
+    return { initialized: false, enabled: false };
+  }
+  try {
+    const parsed = parseConfigYaml(readFileSync(configPath, "utf8"));
+    if (!parsed) return { initialized: false, enabled: false };
+    return { initialized: true, enabled: parsed.auto_update !== false };
+  } catch {
+    return { initialized: false, enabled: false };
+  }
+}
+
+export function setAutoUpdateEnabled(cwd: string, enabled: boolean): boolean {
+  const configPath = join(cwd, CONFIG_FILENAME);
+  if (!existsSync(configPath)) return false;
+  const raw = readFileSync(configPath, "utf8");
+  const parsed = parseConfigYaml(raw);
+  if (!parsed) return false;
+  const next: AgentsEnvConfig = {
+    ...parsed,
+    auto_update: enabled,
+  };
+  writeFileSync(configPath, serializeConfigYaml(next), "utf8");
+  return true;
 }

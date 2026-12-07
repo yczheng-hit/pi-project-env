@@ -1,0 +1,532 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { isAutoUpdateEnabled, slugify } from "./config.js";
+import { createLineDiff, mergeAgentsMd, writeIfChanged } from "./files.js";
+import { extractJsonFromText, type ModelCompleter } from "./planner.js";
+import { buildRuntimePromptSection } from "./runtime.js";
+import { inspectParentDir, scanRepository, scanRulesInDir } from "./scanner.js";
+import {
+  renderAgentsManagedBlock,
+  renderCustomSkill,
+  renderRuleMarkdown,
+  type RuleIndexEntry,
+} from "./templates.js";
+import type {
+  CustomSkillSpec,
+  RepoSnapshot,
+  RuleSpec,
+  SuggestionItem,
+  TurnDigest,
+  TurnToolSummary,
+  UIHandler,
+  VerificationResult,
+} from "./types.js";
+
+const ENGINEERING_TOOLS = new Set([
+  "write",
+  "edit",
+  "replace",
+  "replace_match",
+  "insert",
+  "move",
+  "copy",
+  "bash",
+]);
+
+const PREFERENCE_SIGNAL_REGEX =
+  /以后|下次|记住|不要再|禁止|必须|约定|规范|规则|流程|总是|优先|skill|rule|踩坑|注意/i;
+
+const ADVISOR_SYSTEM_PROMPT = `你是 Pi Coding Agent 插件 /project-env 的旁路环境顾问（不参与主线对话）。
+你只负责在一次开发对话结束后，克制地评估本轮是否产生了**值得沉淀为项目 Rule（.pi/rules/）或 Skill（.pi/skills/）**的高价值经验。
+
+严格遵守以下克制原则（宁缺毋滥）：
+1. 只有在出现以下 4 类明确信号之一时，才输出 should_propose = true：
+   - 解决了项目特有的环境/架构/工具链坑，值得固化为 Rule 避免重犯；
+   - 用户明确纠正了 AI 的做法、禁忌、风格或约束，值得写入或更新 Rule；
+   - 本轮跑通了一套可重复执行的项目专属多步流程（如发布/构建/迁移），值得沉淀为 Skill；
+   - 现有某条 Skill 或 Rule 与本轮代码事实冲突或已过时，需要更新。
+2. 普通问答、一次性临时修改、常识性工程习惯（如“改代码前看测试”）绝不要建议，直接返回 { "should_propose": false, "suggestions": [] }。
+3. 最多输出 2 条建议；每条必须包含清晰的原因 (reason)、更新方案 (update_plan)、可执行验证方案 (verification_plan)，以及完整的 rule_spec 或 skill_spec。
+4. 若当前仓库记忆库已禁用，不要在建议中出现记忆库相关步骤。
+
+仅输出一个合法 JSON 对象：
+{
+  "should_propose": false,
+  "suggestions": [
+    {
+      "kind": "rule | skill",
+      "action": "create | update",
+      "reason": "一句话说明为什么值得沉淀或更新",
+      "update_plan": "一句话说明具体改动内容",
+      "verification_plan": "一句话说明如何验证该规则或 Skill 生效",
+      "rule_spec": {
+        "id": "kebab-case-id",
+        "title": "规则标题",
+        "trigger": "修改某类文件或接口",
+        "summary": "一句话摘要",
+        "guidelines": ["具体可执行要求 1", "具体可执行要求 2"]
+      },
+      "skill_spec": {
+        "name": "kebab-case-name",
+        "description": "一句话描述触发场景与作用",
+        "when_to_use": "适用场景",
+        "steps": ["步骤 1", "步骤 2"]
+      }
+    }
+  ]
+}`;
+
+export interface SessionBranchEntryLike {
+  id?: string;
+  type?: string;
+  message?: {
+    role?: string;
+    content?: unknown;
+    toolName?: string;
+    isError?: boolean;
+  };
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === "object") {
+      const rec = block as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        parts.push(rec.text);
+      }
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+/**
+ * Extracts a compact skim of the latest completed user->assistant turn from Pi session entries,
+ * keeping tool names & brief previews while omitting large file bodies.
+ */
+export function extractLatestTurnDigest(entries: SessionBranchEntryLike[]): TurnDigest | undefined {
+  let lastUserIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e?.type === "message" && e.message?.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx === -1) return undefined;
+
+  const userEntry = entries[lastUserIdx];
+  const userPrompt = extractTextFromContent(userEntry.message?.content).slice(0, 1200);
+  if (!userPrompt) return undefined;
+
+  const tools: TurnToolSummary[] = [];
+  let assistantReply = "";
+  let lastEntryId = userEntry.id ?? String(lastUserIdx);
+
+  for (let i = lastUserIdx + 1; i < entries.length; i++) {
+    const e = entries[i];
+    if (!e || e.type !== "message" || !e.message) continue;
+    if (e.id) lastEntryId = e.id;
+
+    if (e.message.role === "assistant") {
+      const content = e.message.content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block && typeof block === "object") {
+            const rec = block as Record<string, unknown>;
+            if (rec.type === "toolCall" && typeof rec.name === "string") {
+              const args =
+                rec.arguments && typeof rec.arguments === "object"
+                  ? (rec.arguments as Record<string, unknown>)
+                  : {};
+              const target =
+                typeof args.path === "string"
+                  ? args.path
+                  : typeof args.command === "string"
+                    ? args.command.slice(0, 100)
+                    : undefined;
+              tools.push({ name: rec.name, target });
+            }
+          }
+        }
+      }
+      const text = extractTextFromContent(content);
+      if (text) {
+        assistantReply = text.slice(0, 1500);
+      }
+    } else if (e.message.role === "toolResult") {
+      const text = extractTextFromContent(e.message.content);
+      const isError = e.message.isError === true;
+      const lastTool = tools[tools.length - 1];
+      if (lastTool) {
+        lastTool.isError = isError;
+        if (isError && text) {
+          lastTool.preview = text.slice(0, 200);
+        }
+      }
+    }
+  }
+
+  if (!assistantReply && tools.length === 0) return undefined;
+
+  return {
+    turnKey: `${userEntry.id ?? lastUserIdx}:${lastEntryId}`,
+    userPrompt,
+    assistantReply,
+    tools: tools.slice(0, 20),
+  };
+}
+
+/**
+ * Zero-token local pre-filter before calling the side-channel advisor model:
+ * - Requires `.agents-env.yaml` to exist (never runs in uninitialized repos)
+ * - Respects `auto_update: false`
+ * - Skips `/project-env` itself and trivial non-engineering chitchat
+ */
+export function shouldInspectTurn(cwd: string, digest: TurnDigest | undefined): boolean {
+  if (!digest) return false;
+  const gate = isAutoUpdateEnabled(cwd);
+  if (!gate.initialized || !gate.enabled) return false;
+
+  const prompt = digest.userPrompt.trim();
+  if (!prompt || prompt.startsWith("/project-env")) return false;
+
+  const hadEngineeringTool = digest.tools.some((t) => ENGINEERING_TOOLS.has(t.name));
+  const hadPreferenceSignal = PREFERENCE_SIGNAL_REGEX.test(prompt);
+  return hadEngineeringTool || hadPreferenceSignal;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((v): v is string => typeof v === "string")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export async function evaluateTurnForSuggestions(
+  digest: TurnDigest,
+  snapshot: RepoSnapshot,
+  completer: ModelCompleter,
+): Promise<SuggestionItem[]> {
+  const payload = {
+    project: {
+      name: snapshot.existingConfig?.project?.name ?? snapshot.dirName,
+      goal: snapshot.existingProjectGoal,
+      memory_mode: snapshot.existingConfig?.memory?.mode ?? "disabled",
+    },
+    existing_skills: snapshot.existingSkills.map((s) => ({ name: s.name, summary: s.summary })),
+    existing_rules: snapshot.existingRules.map((r) => ({
+      name: r.name,
+      title: r.title,
+      trigger: r.trigger,
+    })),
+    latest_turn: {
+      user_prompt: digest.userPrompt,
+      tools: digest.tools,
+      assistant_reply: digest.assistantReply,
+    },
+  };
+
+  const raw = await completer.complete(
+    ADVISOR_SYSTEM_PROMPT,
+    `请评估以下已完成回合是否需要新增或更新 Skill / Rule：\n\n${JSON.stringify(payload, null, 2)}`,
+  );
+
+  let parsed: unknown;
+  try {
+    parsed = extractJsonFromText(raw);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const obj = parsed as Record<string, unknown>;
+  if (obj.should_propose !== true || !Array.isArray(obj.suggestions)) return [];
+
+  const results: SuggestionItem[] = [];
+  for (const item of obj.suggestions.slice(0, 2)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const kind = rec.kind === "skill" || rec.kind === "rule" ? rec.kind : undefined;
+    const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
+    const updatePlan = typeof rec.update_plan === "string" ? rec.update_plan.trim() : "";
+    const verificationPlan =
+      typeof rec.verification_plan === "string" ? rec.verification_plan.trim() : "";
+    if (!kind || !reason || !updatePlan) continue;
+
+    if (kind === "rule" && rec.rule_spec && typeof rec.rule_spec === "object") {
+      const rs = rec.rule_spec as Record<string, unknown>;
+      const id = typeof rs.id === "string" ? slugify(rs.id) : "";
+      const title = typeof rs.title === "string" ? rs.title.trim() : "";
+      const trigger = typeof rs.trigger === "string" ? rs.trigger.trim() : "";
+      const summary = typeof rs.summary === "string" ? rs.summary.trim() : title;
+      const guidelines = asStringArray(rs.guidelines);
+      if (!id || !title || !trigger) continue;
+
+      const targetPath = `.pi/rules/${id}.md`;
+      const action: "create" | "update" = existsSync(join(snapshot.cwd, targetPath))
+        ? "update"
+        : "create";
+      const ruleSpec: RuleSpec = { id, title, trigger, summary, guidelines };
+      results.push({
+        id: `rule:${id}`,
+        kind: "rule",
+        action,
+        targetPath,
+        reason,
+        updatePlan,
+        verificationPlan:
+          verificationPlan || `校验 ${targetPath} 触发条件与 AGENTS.md 索引，下次触发同类场景核对生效。`,
+        ruleSpec,
+      });
+    } else if (kind === "skill" && rec.skill_spec && typeof rec.skill_spec === "object") {
+      const ss = rec.skill_spec as Record<string, unknown>;
+      const name = typeof ss.name === "string" ? slugify(ss.name) : "";
+      const description = typeof ss.description === "string" ? ss.description.trim() : "";
+      const when_to_use =
+        typeof ss.when_to_use === "string" ? ss.when_to_use.trim() : description;
+      const steps = asStringArray(ss.steps);
+      if (!name || !description) continue;
+
+      const targetPath = `.pi/skills/${name}/SKILL.md`;
+      const action: "create" | "update" = existsSync(join(snapshot.cwd, targetPath))
+        ? "update"
+        : "create";
+      const skillSpec: CustomSkillSpec = { name, description, when_to_use, steps };
+      results.push({
+        id: `skill:${name}`,
+        kind: "skill",
+        action,
+        targetPath,
+        reason,
+        updatePlan,
+        verificationPlan:
+          verificationPlan || `重载后确认 /skill:${name} 出现在可用列表并试跑一次核心步骤。`,
+        skillSpec,
+      });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Formats the compact 2-3 line post-reply suggestion card shown via CustomEntry (0 LLM context tokens).
+ */
+export function formatSuggestionCardLines(items: SuggestionItem[]): string[] {
+  const lines: string[] = [
+    `检测到 ${items.length} 条可沉淀的 Skill/Rule 更新建议，是否需要更新？`,
+  ];
+  for (const item of items) {
+    const verb = item.action === "create" ? "新增" : "更新";
+    const label = item.kind === "rule" ? "Rule" : "Skill";
+    lines.push(`• ${verb} ${label} ${item.targetPath} — ${item.reason}`);
+    lines.push(`  更新方案：${item.updatePlan}`);
+    lines.push(`  验证方案：${item.verificationPlan}`);
+  }
+  lines.push("→ 输入 `/project-env apply` 逐个查看 diff 并确认拍板，或 `/project-env dismiss` 忽略");
+  return lines;
+}
+
+export function renderSuggestionContent(item: SuggestionItem): string | undefined {
+  if (item.kind === "rule" && item.ruleSpec) {
+    return renderRuleMarkdown(item.ruleSpec);
+  }
+  if (item.kind === "skill" && item.skillSpec) {
+    return renderCustomSkill(item.skillSpec);
+  }
+  return undefined;
+}
+
+/**
+ * Runs deterministic post-write verification on an approved Skill or Rule.
+ */
+export function verifyArtifact(cwd: string, item: SuggestionItem): VerificationResult {
+  const checks: string[] = [];
+  const issues: string[] = [];
+  const absPath = join(cwd, item.targetPath);
+
+  if (!existsSync(absPath)) {
+    return {
+      targetPath: item.targetPath,
+      ok: false,
+      checks,
+      issues: [`文件不存在：${item.targetPath}`],
+      manualCheck: item.verificationPlan,
+    };
+  }
+
+  const content = readFileSync(absPath, "utf8");
+  checks.push(`文件已落盘：${item.targetPath}`);
+
+  if (item.kind === "rule") {
+    if (/^#\s+.+/m.test(content)) checks.push("包含规则标题");
+    else issues.push("缺少一级标题 (# 标题)");
+
+    if (/^-\s*触发条件[:：]\s*.+/m.test(content)) checks.push("包含触发条件");
+    else issues.push("缺少 `- 触发条件：` 字段");
+
+    const agentsPath = join(cwd, "AGENTS.md");
+    if (existsSync(agentsPath) && readFileSync(agentsPath, "utf8").includes(item.targetPath)) {
+      checks.push("AGENTS.md 已索引该规则路径");
+    } else {
+      issues.push("AGENTS.md 尚未包含该规则路径");
+    }
+
+    const runtimeSection = buildRuntimePromptSection(cwd);
+    if (runtimeSection && runtimeSection.includes(item.targetPath)) {
+      checks.push("before_agent_start 运行时路由已收录");
+    } else {
+      issues.push("before_agent_start 运行时路由未收录该规则");
+    }
+  } else {
+    const hasFrontmatter = /^---\n[\s\S]*?\n---/.test(content);
+    const hasName = /^name:\s*\S+/m.test(content);
+    const hasDesc = /^description:\s*\S+/m.test(content);
+    if (hasFrontmatter && hasName && hasDesc) {
+      checks.push("Skill YAML frontmatter (name/description) 合法");
+    } else {
+      issues.push("Skill 缺少合法 YAML frontmatter（需包含 name 与 description）");
+    }
+  }
+
+  return {
+    targetPath: item.targetPath,
+    ok: issues.length === 0,
+    checks,
+    issues,
+    manualCheck: item.verificationPlan,
+  };
+}
+
+export interface ApplySuggestionsResult {
+  applied: string[];
+  skipped: string[];
+  verifications: VerificationResult[];
+  hasFileChanges: boolean;
+}
+
+/**
+ * Walks through each pending suggestion one by one for explicit human approval,
+ * writes approved items, refreshes AGENTS.md rule index, and runs deterministic verification.
+ */
+export async function applySuggestionsOneByOne(
+  cwd: string,
+  items: SuggestionItem[],
+  ui: UIHandler,
+): Promise<ApplySuggestionsResult> {
+  const applied: string[] = [];
+  const skipped: string[] = [];
+  const verifications: VerificationResult[] = [];
+  let rulesChanged = false;
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const nextContent = renderSuggestionContent(item);
+    if (!nextContent) {
+      skipped.push(item.targetPath);
+      continue;
+    }
+
+    const absPath = join(cwd, item.targetPath);
+    const current = existsSync(absPath) ? readFileSync(absPath, "utf8") : undefined;
+    const preview =
+      current !== undefined
+        ? createLineDiff(item.targetPath, current, nextContent)
+        : nextContent;
+
+    const verb = item.action === "create" ? "新增" : "更新";
+    const summaryBlock = [
+      `[${i + 1}/${items.length}] ${verb} ${item.kind === "rule" ? "Rule" : "Skill"}: ${item.targetPath}`,
+      `原因：${item.reason}`,
+      `更新方案：${item.updatePlan}`,
+      `验证方案：${item.verificationPlan}`,
+      "",
+      preview,
+    ].join("\n");
+
+    let approved = false;
+    if (ui.hasUI) {
+      ui.notify(summaryBlock, "info");
+      const optApprove = `批准${verb} ${item.targetPath}`;
+      const optSkip = `跳过 ${item.targetPath}`;
+      const choice = await ui.select(
+        `[${i + 1}/${items.length}] 请确认是否${verb} ${item.targetPath}：`,
+        [optApprove, optSkip],
+      );
+      approved = choice === optApprove;
+    }
+
+    if (!approved) {
+      skipped.push(item.targetPath);
+      continue;
+    }
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    writeFileSync(absPath, nextContent, "utf8");
+    applied.push(item.targetPath);
+    if (item.kind === "rule") {
+      rulesChanged = true;
+    }
+  }
+
+  // Sync AGENTS.md rule index whenever any rule was approved and written.
+  if (rulesChanged) {
+    const snapshot = scanRepository(cwd);
+    if (snapshot.existingConfig) {
+      const parentSetting = snapshot.existingConfig.project.parent;
+      const parentInfo =
+        parentSetting && parentSetting !== "auto"
+          ? inspectParentDir(cwd, resolve(cwd, parentSetting))
+          : parentSetting === "auto"
+            ? undefined
+            : snapshot.detectedParent;
+
+      const rules: RuleIndexEntry[] = scanRulesInDir(cwd).map((r) => ({
+        name: r.name,
+        path: r.path,
+        trigger: r.trigger || `涉及「${r.title || r.name}」相关任务`,
+      }));
+
+      const block = renderAgentsManagedBlock({
+        cwd,
+        config: snapshot.existingConfig,
+        projectGoal: snapshot.existingProjectGoal,
+        parentPath: parentSetting,
+        parentInfo,
+        requirements: snapshot.existingAgentsRequirements,
+        rules,
+      });
+      writeIfChanged(cwd, "AGENTS.md", mergeAgentsMd(snapshot.existingAgentsMd, block));
+    }
+  }
+
+  for (const item of items) {
+    if (applied.includes(item.targetPath)) {
+      verifications.push(verifyArtifact(cwd, item));
+    }
+  }
+
+  return {
+    applied,
+    skipped,
+    verifications,
+    hasFileChanges: applied.length > 0,
+  };
+}
+
+/**
+ * Checks whether a tool target path falls inside `.pi/skills/` or `.pi/rules/` of `cwd`.
+ */
+export function isProtectedSkillOrRulePath(cwd: string, rawPath: string | undefined): string | undefined {
+  if (!rawPath || !rawPath.trim()) return undefined;
+  const absCwd = resolve(cwd);
+  const absTarget = resolve(absCwd, rawPath.trim());
+  const rel = relative(absCwd, absTarget).split("\\").join("/");
+  if (rel.startsWith(".pi/skills/") || rel === ".pi/skills" || rel.startsWith(".pi/rules/") || rel === ".pi/rules") {
+    return rel;
+  }
+  return undefined;
+}
