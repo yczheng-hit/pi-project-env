@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILENAME, slugify } from "./config.js";
@@ -12,6 +13,43 @@ import type {
 
 export const AGENTS_BEGIN_MARKER = "<!-- project-env:begin -->";
 export const AGENTS_END_MARKER = "<!-- project-env:end -->";
+
+export const TEMPLATE_MARKER_REGEX = /^<!-- project-env:template id=([^\s]+)(?: sig=([a-f0-9]{12}))? -->$/m;
+
+export function computeTemplateSignature(contentWithoutMarkerLine: string): string {
+  return createHash("sha256").update(contentWithoutMarkerLine, "utf8").digest("hex").slice(0, 12);
+}
+
+/**
+ * Inserts an explicit template marker with an inline 12-hex body signature.
+ * This lets us distinguish normal template/config upgrades (untouched template)
+ * from real manual edits without storing any hash table in .agents-env.yaml.
+ */
+export function buildSignedTemplate(id: string, beforeMarker: string[], afterMarker: string[]): string {
+  const unsigned = [...beforeMarker, ...afterMarker].join("\n");
+  const sig = computeTemplateSignature(unsigned);
+  const marker = `${TEMPLATE_MARKER_PREFIX} id=${id} sig=${sig} -->`;
+  return [...beforeMarker, marker, ...afterMarker].join("\n");
+}
+
+export type TemplateFileKind = "user_owned" | "untouched_template" | "modified_template";
+
+export function inspectTemplateFile(content: string): TemplateFileKind {
+  if (!content.includes(TEMPLATE_MARKER_PREFIX)) {
+    return "user_owned";
+  }
+  const match = content.match(TEMPLATE_MARKER_REGEX);
+  if (!match || !match[2]) {
+    return "modified_template";
+  }
+  const expectedSig = match[2];
+  const lines = content.split("\n");
+  const idx = lines.findIndex((l) => TEMPLATE_MARKER_REGEX.test(l));
+  if (idx === -1) return "modified_template";
+  const withoutMarker = [...lines.slice(0, idx), ...lines.slice(idx + 1)].join("\n");
+  const actualSig = computeTemplateSignature(withoutMarker);
+  return actualSig === expectedSig ? "untouched_template" : "modified_template";
+}
 
 export interface SkillIndexEntry {
   name: string;
@@ -42,26 +80,30 @@ export function renderRepoDocsSkill(docs: string[], sources: KnowledgeSource[]):
       ? existingDocs.map((d) => `- \`${d}\``).join("\n")
       : "- 当前仓库尚无独立文档文件；新增文档后可同步登记到 `.agents-env.yaml` 的 `knowledge.sources`。";
 
-  return [
-    "---",
-    "name: repo-docs-guide",
-    "description: 优先查阅仓库内文档与项目配置以获取架构、约定与使用说明。",
-    "---",
-    `${TEMPLATE_MARKER_PREFIX} id=repo-docs-guide -->`,
-    "",
-    "# 仓库文档查阅指南",
-    "",
-    "在设计改动、回答项目问题或修改接口前，优先从仓库内已存在的文档获取事实依据。",
-    "",
-    "## 优先查阅路径",
-    docLines,
-    "",
-    "## 执行步骤",
-    `1. 读取 \`${CONFIG_FILENAME}\` 了解项目目标与已登记的知识来源。`,
-    "2. 按需查阅上述仓库文档，避免依赖未经核实的假设。",
-    "3. 若文档与代码实现存在差异，以代码与测试为准，并在变更中同步更新相关文档。",
-    "",
-  ].join("\n");
+  return buildSignedTemplate(
+    "repo-docs-guide",
+    [
+      "---",
+      "name: repo-docs-guide",
+      "description: 优先查阅仓库内文档与项目配置以获取架构、约定与使用说明。",
+      "---",
+    ],
+    [
+      "",
+      "# 仓库文档查阅指南",
+      "",
+      "在设计改动、回答项目问题或修改接口前，优先从仓库内已存在的文档获取事实依据。",
+      "",
+      "## 优先查阅路径",
+      docLines,
+      "",
+      "## 执行步骤",
+      `1. 读取 \`${CONFIG_FILENAME}\` 了解项目目标与已登记的知识来源。`,
+      "2. 按需查阅上述仓库文档，避免依赖未经核实的假设。",
+      "3. 若文档与代码实现存在差异，以代码与测试为准，并在变更中同步更新相关文档。",
+      "",
+    ],
+  );
 }
 
 export function renderDevWorkflowSkill(stack: string[]): string {
@@ -80,26 +122,30 @@ export function renderDevWorkflowSkill(stack: string[]): string {
     verificationHints.push("运行项目已有的测试、构建或最小可复现验证命令确认改动有效。");
   }
 
-  return [
-    "---",
-    "name: dev-workflow",
-    `description: 适用于 ${stackLabel} 的标准需求分析、改动实施与验证流程。`,
-    "---",
-    `${TEMPLATE_MARKER_PREFIX} id=dev-workflow -->`,
-    "",
-    `# ${stackLabel} 开发工作流`,
-    "",
-    "## 执行步骤",
-    `1. 读取 \`${CONFIG_FILENAME}\` 与 \`AGENTS.md\`，明确项目目标及适用规则。`,
-    "2. 修改前先检查相关代码、文档和现有测试，保持最小且清晰的改动范围。",
-    "3. 完成改动后执行验证：",
-    ...verificationHints.map((h) => `   - ${h}`),
-    "4. 总结变更内容、验证命令及未覆盖项。",
-    "",
-  ].join("\n");
+  return buildSignedTemplate(
+    "dev-workflow",
+    [
+      "---",
+      "name: dev-workflow",
+      `description: 适用于 ${stackLabel} 的标准需求分析、改动实施与验证流程。`,
+      "---",
+    ],
+    [
+      "",
+      `# ${stackLabel} 开发工作流`,
+      "",
+      "## 执行步骤",
+      `1. 读取 \`${CONFIG_FILENAME}\` 与 \`AGENTS.md\`，明确项目目标及适用规则。`,
+      "2. 修改前先检查相关代码、文档和现有测试，保持最小且清晰的改动范围。",
+      "3. 完成改动后执行验证：",
+      ...verificationHints.map((h) => `   - ${h}`),
+      "4. 总结变更内容、验证命令及未覆盖项。",
+      "",
+    ],
+  );
 }
 
-export function renderMemoryWorkflowSkill(config: AgentsEnvConfig): string {
+export function renderMemoryWorkflowSkill(config: AgentsEnvConfig, cliCommand = "basic-memory"): string {
   const writeStore = config.memory?.write_store;
   const readOnlyStores = config.memory?.read_only_stores ?? [];
 
@@ -109,35 +155,62 @@ export function renderMemoryWorkflowSkill(config: AgentsEnvConfig): string {
   }
   if (readOnlyStores.length > 0) {
     bindingLines.push(
-      `- 只读依赖库：${readOnlyStores.map((s) => `\`${s}\``).join("、")}（仅查询，不得写入）`,
+      `- 只读依赖库：${readOnlyStores.map((s) => `\`${s}\``).join("、")}（仅查询，禁止写入）`,
     );
   }
   if (bindingLines.length === 0) {
     bindingLines.push("- 记忆库配置以 `.agents-env.yaml` 中 `memory` 字段为准。");
   }
 
-  return [
-    "---",
-    "name: memory-workflow",
-    "description: 按项目配置查询只读共享记忆库并在需要时将关键决策沉淀到项目记忆库。",
-    "---",
-    `${TEMPLATE_MARKER_PREFIX} id=memory-workflow -->`,
-    "",
-    "# 记忆库协作流程",
-    "",
-    "## 已绑定记忆库",
-    ...bindingLines,
-    "",
-    "## 执行步骤",
-    "1. 在开展跨模块设计或排查历史背景前，先查询已绑定的记忆库获取相关约定与决策。",
-    readOnlyStores.length > 0
-      ? "2. 对只读依赖库仅执行查询，不要向团队共享库写入项目临时记录。"
-      : "2. 确认待写入信息具备长期复用价值，避免记录临时调试噪音。",
-    writeStore
-      ? `3. 完成重要架构决策、接口变更或故障复盘后，将结构化摘要写入 \`${writeStore}\`。`
-      : "3. 如需持久化项目决策，请先在 `.agents-env.yaml` 中绑定可用写入库。",
-    "",
-  ].join("\n");
+  const commandLines: string[] = ["```bash"];
+  const searchStores = [...new Set([...(writeStore ? [writeStore] : []), ...readOnlyStores])];
+  for (const store of searchStores) {
+    commandLines.push(
+      `# 查询记忆库 ${store}${readOnlyStores.includes(store) && store !== writeStore ? "（只读）" : ""}`,
+      `${cliCommand} tool search "<关键词>" --project "${store}" --local --json`,
+    );
+  }
+  if (writeStore) {
+    commandLines.push(
+      `# 查看项目库 ${writeStore} 最近记录`,
+      `${cliCommand} tool recent --project "${writeStore}" --local`,
+      `# 写入项目决策到 ${writeStore}`,
+      `${cliCommand} tool write --title "<决策标题>" --directory decisions --project "${writeStore}" --local --content "<Markdown摘要>"`,
+    );
+  }
+  commandLines.push("```");
+
+  return buildSignedTemplate(
+    "memory-workflow",
+    [
+      "---",
+      "name: memory-workflow",
+      "description: 通过 Basic Memory CLI/MCP 查询已绑定的只读共享库，并将关键决策沉淀到项目记忆库。",
+      "---",
+    ],
+    [
+      "",
+      "# 记忆库协作流程",
+      "",
+      "## 已绑定记忆库",
+      ...bindingLines,
+      "",
+      "## 可执行命令（Basic Memory CLI）",
+      "若当前会话已接入 Basic Memory MCP，可直接调用对应的 `bm_search` / `bm_read` / `bm_write` 工具；否则通过 `bash` 执行以下命令：",
+      "",
+      ...commandLines,
+      "",
+      "## 执行步骤",
+      "1. 在开展跨模块设计或排查历史背景前，先执行 `tool search` 查询已绑定的记忆库获取既有约定与决策。",
+      readOnlyStores.length > 0
+        ? `2. 对只读依赖库（${readOnlyStores.map((s) => `\`${s}\``).join("、")}）仅执行 \`tool search\` / \`tool read\`，严禁执行 \`tool write\`。`
+        : "2. 确认待写入信息具备长期复用价值，避免记录临时调试噪音。",
+      writeStore
+        ? `3. 完成重要架构决策、接口变更或故障复盘后，使用 \`tool write --project "${writeStore}"\` 将结构化摘要写入项目库。`
+        : "3. 当前未绑定写入库，仅执行查询操作。",
+      "",
+    ],
+  );
 }
 
 export function renderCustomSkill(spec: CustomSkillSpec): string {
@@ -147,21 +220,20 @@ export function renderCustomSkill(spec: CustomSkillSpec): string {
       ? spec.steps.map((s, idx) => `${idx + 1}. ${s}`)
       : ["1. 阅读 `.agents-env.yaml` 与相关规则后执行任务。"];
 
-  return [
-    "---",
-    `name: ${safeName}`,
-    `description: ${spec.description}`,
-    "---",
-    `${TEMPLATE_MARKER_PREFIX} id=${safeName} -->`,
-    "",
-    `# ${safeName}`,
-    "",
-    `- 适用场景：${spec.when_to_use}`,
-    "",
-    "## 执行步骤",
-    ...steps,
-    "",
-  ].join("\n");
+  return buildSignedTemplate(
+    safeName,
+    ["---", `name: ${safeName}`, `description: ${spec.description}`, "---"],
+    [
+      "",
+      `# ${safeName}`,
+      "",
+      `- 适用场景：${spec.when_to_use}`,
+      "",
+      "## 执行步骤",
+      ...steps,
+      "",
+    ],
+  );
 }
 
 export function renderRuleMarkdown(rule: RuleSpec): string {
@@ -171,17 +243,20 @@ export function renderRuleMarkdown(rule: RuleSpec): string {
       ? rule.guidelines.map((g) => `- ${g}`)
       : [`- 遵循「${rule.title}」相关约定并在改动前进行自检。`];
 
-  return [
-    `${TEMPLATE_MARKER_PREFIX} id=${safeId} -->`,
-    `# ${rule.title}`,
-    "",
-    `- 触发条件：${rule.trigger}`,
-    `- 规则摘要：${rule.summary}`,
-    "",
-    "## 具体要求",
-    ...guidelines,
-    "",
-  ].join("\n");
+  return buildSignedTemplate(
+    safeId,
+    [],
+    [
+      `# ${rule.title}`,
+      "",
+      `- 触发条件：${rule.trigger}`,
+      `- 规则摘要：${rule.summary}`,
+      "",
+      "## 具体要求",
+      ...guidelines,
+      "",
+    ],
+  );
 }
 
 export interface RenderAgentsBlockInput {

@@ -41,37 +41,82 @@ export interface MemoryAdapter {
 const OWNER_MARKER_FILE = ".project-env-owner.json";
 
 export interface BasicMemoryAdapterOptions {
+  /** Binary name or full command string (e.g. "basic-memory", "bm", or "uvx --from basic-memory basic-memory"). */
   binary?: string;
+  /** Extra leading arguments passed before subcommands (e.g. ["--from", "basic-memory", "basic-memory"] when binary="uvx"). */
+  baseArgs?: string[];
+  /** Directory under which new project memory stores are created. */
   baseDir?: string;
   timeoutMs?: number;
+  /** Optional environment overrides (e.g. isolated HOME for tests). */
+  env?: NodeJS.ProcessEnv;
+}
+
+function splitCommand(spec: string): { binary: string; args: string[] } {
+  const parts = spec.trim().split(/\s+/).filter(Boolean);
+  return {
+    binary: parts[0] ?? "basic-memory",
+    args: parts.slice(1),
+  };
 }
 
 /**
- * Adapter for Basic Memory CLI (`basic-memory`).
- * Uses `basic-memory project list` and `basic-memory project add <name> <path>`.
- * Ownership is tracked via `.project-env-owner.json` inside the store directory
- * so retries and repeated runs can reliably match stores by `project.id`.
+ * Adapter for Basic Memory CLI (`basic-memory` / `bm` v1.1+).
+ * Verified commands:
+ * - `basic-memory --version`
+ * - `basic-memory project list --local --json` -> `{ projects: [{ name, local_path, ... }] }`
+ * - `basic-memory project add <name> <path> --local --no-wait`
+ *
+ * Ownership is tracked via `.project-env-owner.json` inside each store directory
+ * so retries and repeated runs can match stores by stable `project.id`.
  */
 export class BasicMemoryAdapter implements MemoryAdapter {
   readonly name = "basic-memory";
   private readonly binary: string;
+  private readonly baseArgs: string[];
   private readonly baseDir: string;
   private readonly timeoutMs: number;
+  private readonly env?: NodeJS.ProcessEnv;
 
   constructor(options: BasicMemoryAdapterOptions = {}) {
-    this.binary = options.binary ?? process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN ?? "basic-memory";
+    const rawBin = options.binary ?? process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN ?? "basic-memory";
+    if (options.baseArgs) {
+      this.binary = rawBin;
+      this.baseArgs = [...options.baseArgs];
+    } else {
+      const parsed = splitCommand(rawBin);
+      this.binary = parsed.binary;
+      this.baseArgs = parsed.args;
+    }
+
+    const effectiveHome = options.env?.HOME ?? process.env.HOME ?? homedir();
     this.baseDir =
       options.baseDir ??
       process.env.PI_PROJECT_ENV_BASIC_MEMORY_DIR ??
-      join(homedir(), "basic-memory");
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+      join(effectiveHome, "basic-memory");
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.env = options.env;
+  }
+
+  private resolveHomeDir(): string {
+    return this.env?.HOME ?? process.env.HOME ?? homedir();
+  }
+
+  private expandTilde(inputPath?: string): string | undefined {
+    if (!inputPath) return undefined;
+    if (inputPath === "~") return this.resolveHomeDir();
+    if (inputPath.startsWith("~/")) {
+      return join(this.resolveHomeDir(), inputPath.slice(2));
+    }
+    return inputPath;
   }
 
   private async runCli(args: string[]): Promise<string> {
     try {
-      const { stdout } = await execFileAsync(this.binary, args, {
+      const { stdout } = await execFileAsync(this.binary, [...this.baseArgs, ...args], {
         timeout: this.timeoutMs,
         encoding: "utf8",
+        env: this.env ? { ...process.env, ...this.env } : process.env,
       });
       return stdout;
     } catch (err: unknown) {
@@ -79,7 +124,7 @@ export class BasicMemoryAdapter implements MemoryAdapter {
       if (error.code === "ENOENT") {
         throw new MemoryAdapterError(
           "UNAVAILABLE",
-          `未找到 Basic Memory CLI (${this.binary})，请先安装 basic-memory 或配置可用适配器。`,
+          `未找到 Basic Memory CLI (${this.binary})，请先安装 basic-memory 或通过 PI_PROJECT_ENV_BASIC_MEMORY_BIN 配置可用命令。`,
         );
       }
       const detail = error.stderr?.trim() || error.message || String(err);
@@ -98,8 +143,9 @@ export class BasicMemoryAdapter implements MemoryAdapter {
   }
 
   private readOwnerProjectId(storePath?: string): string | undefined {
-    if (!storePath) return undefined;
-    const markerPath = join(storePath, OWNER_MARKER_FILE);
+    const resolved = this.expandTilde(storePath);
+    if (!resolved) return undefined;
+    const markerPath = join(resolved, OWNER_MARKER_FILE);
     if (!existsSync(markerPath)) return undefined;
     try {
       const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as { projectId?: string };
@@ -109,71 +155,54 @@ export class BasicMemoryAdapter implements MemoryAdapter {
     }
   }
 
-  private parseProjectList(output: string): MemoryStoreInfo[] {
+  private parseProjectListJson(output: string): MemoryStoreInfo[] {
     const trimmed = output.trim();
     if (!trimmed) return [];
 
-    // Support JSON output if Basic Memory returns JSON.
-    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        const items = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray((parsed as { projects?: unknown[] }).projects)
-            ? (parsed as { projects: unknown[] }).projects
-            : [];
-        const stores: MemoryStoreInfo[] = [];
-        for (const item of items) {
-          if (item && typeof item === "object") {
-            const rec = item as Record<string, unknown>;
-            const name = typeof rec.name === "string" ? rec.name : undefined;
-            const path = typeof rec.path === "string" ? rec.path : undefined;
-            if (name) {
-              stores.push({ name, path, ownerProjectId: this.readOwnerProjectId(path) });
-            }
-          }
-        }
-        return stores;
-      } catch {
-        // Fall through to text parser
-      }
+    // Locate JSON payload in case CLI emitted leading info/progress lines.
+    const jsonStart = Math.min(
+      ...[trimmed.indexOf("{"), trimmed.indexOf("[")].filter((i) => i >= 0),
+    );
+    if (!Number.isFinite(jsonStart)) {
+      throw new MemoryAdapterError(
+        "COMMAND_FAILED",
+        `无法解析 basic-memory project list --json 输出: ${trimmed.slice(0, 200)}`,
+      );
     }
 
-    // Parse table / plain-text lines from `basic-memory project list`.
+    const parsed = JSON.parse(trimmed.slice(jsonStart)) as unknown;
+    const items = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray((parsed as { projects?: unknown[] }).projects)
+        ? (parsed as { projects: unknown[] }).projects
+        : [];
+
     const stores: MemoryStoreInfo[] = [];
-    for (const rawLine of trimmed.split("\n")) {
-      const line = rawLine.trim();
-      if (!line || /^[─┌┐└┘├┤┬┴┼=+-]+$/.test(line)) continue;
-      if (/^(name|project)\b/i.test(line)) continue;
-
-      // Pipe-separated rich table: │ name │ /path/to/store │ ... │
-      if (line.includes("│") || line.includes("|")) {
-        const cols = line
-          .split(/[│|]/)
-          .map((c) => c.trim())
-          .filter(Boolean);
-        if (cols.length >= 2 && !/^name$/i.test(cols[0])) {
-          const name = cols[0].replace(/\s*\(default\)$/i, "").trim();
-          const path = cols[1];
-          stores.push({ name, path, ownerProjectId: this.readOwnerProjectId(path) });
-        }
-        continue;
-      }
-
-      // Colon-separated: `name: /path`
-      const colonMatch = line.match(/^([a-zA-Z0-9._-]+)\s*[:\-]\s*(\S+.*)$/);
-      if (colonMatch) {
-        const name = colonMatch[1];
-        const path = colonMatch[2].trim();
-        stores.push({ name, path, ownerProjectId: this.readOwnerProjectId(path) });
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec.name === "string" ? rec.name.trim() : undefined;
+      const rawPath =
+        typeof rec.local_path === "string" && rec.local_path.trim()
+          ? rec.local_path.trim()
+          : typeof rec.path === "string" && rec.path.trim()
+            ? rec.path.trim()
+            : undefined;
+      const resolvedPath = this.expandTilde(rawPath);
+      if (name) {
+        stores.push({
+          name,
+          path: resolvedPath,
+          ownerProjectId: this.readOwnerProjectId(resolvedPath),
+        });
       }
     }
     return stores;
   }
 
   async listStores(): Promise<MemoryStoreInfo[]> {
-    const out = await this.runCli(["project", "list"]);
-    return this.parseProjectList(out);
+    const out = await this.runCli(["project", "list", "--local", "--json"]);
+    return this.parseProjectListJson(out);
   }
 
   async getStore(name: string): Promise<MemoryStoreInfo | undefined> {
@@ -189,14 +218,14 @@ export class BasicMemoryAdapter implements MemoryAdapter {
 
     const storePath = join(this.baseDir, req.name);
     mkdirSync(storePath, { recursive: true });
-    await this.runCli(["project", "add", req.name, storePath]);
-
-    // Write lightweight ownership marker inside the newly created store directory.
+    // Write ownership marker before registering so even an interrupted local YAML write leaves clear ownership.
     writeFileSync(
       join(storePath, OWNER_MARKER_FILE),
       JSON.stringify({ projectId: req.projectId, projectName: req.projectName }, null, 2) + "\n",
       "utf8",
     );
+
+    await this.runCli(["project", "add", req.name, storePath, "--local", "--no-wait"]);
 
     return {
       name: req.name,

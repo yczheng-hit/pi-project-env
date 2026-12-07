@@ -1,5 +1,6 @@
 import type { ModelCompleter } from "../src/planner.js";
 import { formatExecutionReport, runProjectEnv } from "../src/runner.js";
+import { buildRuntimePromptSection } from "../src/runtime.js";
 import type { UIHandler } from "../src/types.js";
 
 const EMPTY_PROMPT_QUESTION = "你希望为这个项目创建或更新什么样的 AI 开发环境？";
@@ -34,7 +35,7 @@ interface PiUIContext {
   notify(message: string, type?: "info" | "warning" | "error"): void;
 }
 
-interface PiExtensionCommandContext {
+interface PiExtensionContext {
   cwd: string;
   mode?: string;
   hasUI: boolean;
@@ -42,11 +43,24 @@ interface PiExtensionCommandContext {
   model: unknown | undefined;
   modelRegistry: PiModelRegistry;
   signal?: AbortSignal;
+}
+
+interface PiExtensionCommandContext extends PiExtensionContext {
   waitForIdle(): Promise<void>;
   reload(): Promise<void>;
 }
 
+interface PiBeforeAgentStartEvent {
+  systemPromptOptions?: {
+    sections?: Record<string, string>;
+  };
+}
+
 interface PiExtensionAPI {
+  on?(
+    event: "before_agent_start",
+    handler: (event: PiBeforeAgentStartEvent, ctx: PiExtensionContext) => Promise<void> | void,
+  ): void;
   registerCommand(
     name: string,
     options: {
@@ -120,6 +134,17 @@ function createUIHandler(ctx: PiExtensionCommandContext): UIHandler {
 }
 
 export default function projectEnvExtension(pi: PiExtensionAPI): void {
+  // Runtime bridge: automatically surface .agents-env.yaml, active memory bindings,
+  // and .pi/rules/ triggers into Pi's structured prompt sections on each agent start.
+  pi.on?.("before_agent_start", (event, ctx) => {
+    const section = buildRuntimePromptSection(ctx.cwd);
+    if (!section || !event.systemPromptOptions) return;
+    if (!event.systemPromptOptions.sections) {
+      event.systemPromptOptions.sections = {};
+    }
+    event.systemPromptOptions.sections["project_env"] = section;
+  });
+
   pi.registerCommand("project-env", {
     description:
       "根据自然语言目标初始化或增量更新当前项目的 AI 开发环境（AGENTS.md、.agents-env.yaml、Skills、Rules 与记忆库）",
@@ -173,6 +198,7 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
               mode: report.mode,
               created: report.created,
               updated: report.updated,
+              removed: report.removed,
               preserved: report.preserved,
               pending: report.pending,
               hasFileChanges: report.hasFileChanges,
@@ -183,7 +209,7 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
 
         if (ctx.hasUI) {
           const summary = report.hasFileChanges
-            ? `/project-env 完成：创建 ${report.created.length}，更新 ${report.updated.length}，保留 ${report.preserved.length}`
+            ? `/project-env 完成：创建 ${report.created.length}，更新 ${report.updated.length}，移除 ${report.removed.length}，保留 ${report.preserved.length}`
             : `/project-env 完成：零变更（保留 ${report.preserved.length} 项）`;
           ctx.ui.notify(summary, report.pending.length > 0 ? "warning" : "info");
         }

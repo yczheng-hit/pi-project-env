@@ -1,7 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
-import { TEMPLATE_MARKER_PREFIX } from "./scanner.js";
-import { AGENTS_BEGIN_MARKER, AGENTS_END_MARKER } from "./templates.js";
+import { AGENTS_BEGIN_MARKER, AGENTS_END_MARKER, inspectTemplateFile } from "./templates.js";
 import type { ConflictDetail, UIHandler } from "./types.js";
 
 /**
@@ -36,7 +43,6 @@ export function createLineDiff(relPath: string, current: string, incoming: strin
   const m = a.length;
   const n = b.length;
 
-  // Standard LCS DP for small markdown files (typical templates are < 200 lines).
   const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
   for (let i = m - 1; i >= 0; i--) {
     for (let j = n - 1; j >= 0; j--) {
@@ -82,11 +88,12 @@ export interface WriteOutcome {
 }
 
 /**
- * Writes a template-managed Skill or Rule file with lightweight safety:
+ * Writes a template-managed Skill or Rule file safely without an external hash table:
  * - Missing file -> create
  * - Byte-identical content -> zero-change preserve
- * - Existing file without template marker (user-owned) -> skip & preserve
- * - Existing template file with different content -> show diff, keep current file by default, ask user if UI available
+ * - User-owned file (no explicit template marker) -> skip & preserve
+ * - Untouched template (inline signature matches body) -> safe silent update (no false-positive conflict!)
+ * - Manually modified template (inline signature mismatch) -> show diff, keep current file by default, let user choose
  */
 export async function applyTemplateFile(
   cwd: string,
@@ -106,18 +113,26 @@ export async function applyTemplateFile(
     return { status: "preserved" };
   }
 
+  const kind = inspectTemplateFile(current);
+
   // User-owned file without explicit template marker: skip and preserve.
-  if (!current.includes(TEMPLATE_MARKER_PREFIX)) {
+  if (kind === "user_owned") {
     return { status: "preserved" };
   }
 
-  // Template file differs from incoming content -> conflict handling.
+  // Untouched plugin template: normal config/template upgrade updates cleanly without false conflict.
+  if (kind === "untouched_template") {
+    writeFileSync(absPath, nextContent, "utf8");
+    return { status: "updated" };
+  }
+
+  // Manually modified template file -> genuine conflict! Show diff and preserve by default.
   const diff = createLineDiff(relPath, current, nextContent);
   if (ui.hasUI) {
     ui.notify(`检测到文件修改冲突：${relPath}\n${diff}`, "warning");
     const optKeep = `保留当前文件 (${relPath})`;
     const optOverwrite = `覆盖为最新模板 (${relPath})`;
-    const choice = await ui.select(`文件 ${relPath} 与新模板存在差异，请选择：`, [
+    const choice = await ui.select(`文件 ${relPath} 包含本地修改且与新模板存在差异，请选择：`, [
       optKeep,
       optOverwrite,
     ]);
@@ -138,6 +153,70 @@ export async function applyTemplateFile(
     status: "preserved",
     conflict: { path: relPath, diff, resolution: "pending" },
     pendingMessage: `文件 ${relPath} 存在本地修改冲突，已保留当前文件等待确认。`,
+  };
+}
+
+export interface RemoveOutcome {
+  status: "removed" | "preserved" | "missing";
+  pendingMessage?: string;
+}
+
+function cleanupEmptySkillDir(absPath: string): void {
+  if (!absPath.endsWith("SKILL.md")) return;
+  const parent = dirname(absPath);
+  try {
+    if (existsSync(parent) && readdirSync(parent).length === 0) {
+      rmdirSync(parent);
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+/**
+ * Safely removes a disabled Skill or removed Rule:
+ * - Untouched template -> delete automatically (and clean empty skill dir) so Pi stops discovering stale skills
+ * - User-owned or manually edited file -> ask confirmation in UI mode; preserve + report pending in non-UI mode
+ */
+export async function removeTemplateFile(
+  cwd: string,
+  relPath: string,
+  reason: string,
+  ui: UIHandler,
+): Promise<RemoveOutcome> {
+  const absPath = join(cwd, relPath);
+  if (!existsSync(absPath)) {
+    return { status: "missing" };
+  }
+
+  const current = readFileSync(absPath, "utf8");
+  const kind = inspectTemplateFile(current);
+
+  if (kind === "untouched_template") {
+    unlinkSync(absPath);
+    cleanupEmptySkillDir(absPath);
+    return { status: "removed" };
+  }
+
+  if (ui.hasUI) {
+    const ok = await ui.confirm(
+      `确认移除 ${relPath}？`,
+      `${reason}。但该文件包含本地修改或为项目自建文件，是否删除？`,
+    );
+    if (ok) {
+      unlinkSync(absPath);
+      cleanupEmptySkillDir(absPath);
+      return { status: "removed" };
+    }
+    return {
+      status: "preserved",
+      pendingMessage: `${reason}，用户选择保留包含本地修改的 ${relPath}。`,
+    };
+  }
+
+  return {
+    status: "preserved",
+    pendingMessage: `${reason}，但 ${relPath} 含本地修改或为自建文件，未自动删除（请按需手动清理）。`,
   };
 }
 

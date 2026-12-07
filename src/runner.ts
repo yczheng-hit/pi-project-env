@@ -8,7 +8,7 @@ import {
   serializeConfigYaml,
   slugify,
 } from "./config.js";
-import { applyTemplateFile, mergeAgentsMd, writeIfChanged } from "./files.js";
+import { applyTemplateFile, mergeAgentsMd, removeTemplateFile, writeIfChanged } from "./files.js";
 import { BasicMemoryAdapter, type MemoryAdapter } from "./memory/adapter.js";
 import { resolveMemory } from "./memory/resolver.js";
 import { generateEnvPlan, type ModelCompleter } from "./planner.js";
@@ -140,6 +140,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
 
   const created: string[] = [];
   const updated: string[] = [];
+  const removed: string[] = [];
   const preserved: string[] = [];
   const pending: string[] = [...memoryResult.pending];
   const warnings: string[] = [...memoryResult.warnings];
@@ -155,48 +156,65 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const yamlContent = serializeConfigYaml(mergedConfig);
   recordOutcome(CONFIG_FILENAME, writeIfChanged(cwd, CONFIG_FILENAME, yamlContent));
 
-  // 6. Decide & materialize Skills
+  // 6. Decide, clean up disabled, and materialize Skills
   const memoryReady = isMemoryReady(mergedConfig);
+  const disabledSkills = new Set(plan.skills.disable);
+  if (!memoryReady) {
+    disabledSkills.add("memory-workflow");
+  }
+
+  // Actually remove disabled template skills from disk so Pi no longer auto-discovers them.
+  for (const skillId of [...disabledSkills].sort()) {
+    const relPath = `.pi/skills/${skillId}/SKILL.md`;
+    const reason =
+      skillId === "memory-workflow" && !memoryReady
+        ? "记忆库已禁用或未就绪，需清理旧的 memory-workflow Skill"
+        : `目标要求停用 Skill "${skillId}"`;
+    const outcome = await removeTemplateFile(cwd, relPath, reason, ui);
+    if (outcome.status === "removed") {
+      removed.push(relPath);
+    } else if (outcome.status === "preserved") {
+      preserved.push(relPath);
+      if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+    }
+  }
+
   const desiredBuiltinSkills = new Set<string>();
 
-  // Preserve already-present builtin skills unless explicitly disabled or memory disabled.
+  // Preserve already-present builtin skills unless disabled.
   for (const existingSkill of snapshot.existingSkills) {
-    if (existingSkill.isTemplate) {
-      if (existingSkill.name === "memory-workflow" && !memoryReady) {
-        continue;
-      }
-      if (!plan.skills.disable.includes(existingSkill.name)) {
-        desiredBuiltinSkills.add(existingSkill.name);
-      }
+    if (existingSkill.isTemplate && !disabledSkills.has(existingSkill.name)) {
+      desiredBuiltinSkills.add(existingSkill.name);
     }
   }
 
   for (const skillId of plan.skills.enable) {
-    if (skillId === "memory-workflow" && !memoryReady) continue;
-    if (!plan.skills.disable.includes(skillId)) {
+    if (!disabledSkills.has(skillId)) {
       desiredBuiltinSkills.add(skillId);
     }
   }
 
   // Auto-enable memory-workflow when memory is ready and not explicitly disabled.
-  if (memoryReady && !plan.skills.disable.includes("memory-workflow")) {
+  if (memoryReady && !disabledSkills.has("memory-workflow")) {
     desiredBuiltinSkills.add("memory-workflow");
   }
 
-  // If repo docs exist and knowledge sources include repo_doc, ensure repo-docs-guide if requested or already present.
+  // If repo docs exist and knowledge sources include repo_doc, ensure repo-docs-guide on init.
   const hasRepoDocSources = (mergedConfig.knowledge?.sources ?? []).some(
     (s) => s.type === "repo_doc" && s.path && existsSync(join(cwd, s.path)),
   );
-  if (hasRepoDocSources && !plan.skills.disable.includes("repo-docs-guide") && !snapshot.isInitialized) {
+  if (hasRepoDocSources && !disabledSkills.has("repo-docs-guide") && !snapshot.isInitialized) {
     desiredBuiltinSkills.add("repo-docs-guide");
   }
 
   const skillIndexMap = new Map<string, SkillIndexEntry>();
 
-  // Keep user-owned existing skills untouched and indexed.
+  // Keep user-owned existing skills untouched and indexed (unless explicitly removed above).
   for (const existingSkill of snapshot.existingSkills) {
-    if (!existingSkill.isTemplate) {
-      preserved.push(existingSkill.path);
+    if (!existingSkill.isTemplate && existsSync(join(cwd, existingSkill.path))) {
+      if (!preserved.includes(existingSkill.path)) {
+        preserved.push(existingSkill.path);
+      }
       skillIndexMap.set(existingSkill.name, {
         name: existingSkill.name,
         path: existingSkill.path,
@@ -204,6 +222,8 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
       });
     }
   }
+
+  const cliBinHint = process.env.PI_PROJECT_ENV_BASIC_MEMORY_BIN?.trim() || "basic-memory";
 
   // Render builtin skills
   for (const skillId of [...desiredBuiltinSkills].sort()) {
@@ -214,7 +234,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     } else if (skillId === "dev-workflow") {
       content = renderDevWorkflowSkill(snapshot.detectedStack);
     } else if (skillId === "memory-workflow" && memoryReady) {
-      content = renderMemoryWorkflowSkill(mergedConfig);
+      content = renderMemoryWorkflowSkill(mergedConfig, cliBinHint);
     }
     if (!content) continue;
 
@@ -233,6 +253,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   // Render custom skills requested by plan
   for (const custom of plan.skills.custom) {
     const safeName = slugify(custom.name);
+    if (disabledSkills.has(safeName)) continue;
     const relPath = `.pi/skills/${safeName}/SKILL.md`;
     const content = renderCustomSkill(custom);
     const outcome = await applyTemplateFile(cwd, relPath, content, ui);
@@ -247,24 +268,45 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     });
   }
 
-  // 7. Decide & materialize Rules
-  const ruleIndexMap = new Map<string, RuleIndexEntry>();
+  // 7. Execute rule removals, then materialize added/updated Rules
+  const removedRuleIds = new Set(plan.rules.remove.map(slugify));
+  for (const ruleId of [...removedRuleIds].sort()) {
+    const relPath = `.pi/rules/${ruleId}.md`;
+    const outcome = await removeTemplateFile(
+      cwd,
+      relPath,
+      `目标要求移除规则 "${ruleId}"`,
+      ui,
+    );
+    if (outcome.status === "removed") {
+      removed.push(relPath);
+    } else if (outcome.status === "preserved") {
+      preserved.push(relPath);
+      if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+    }
+  }
 
-  // Keep all existing rules indexed (user-owned or already-present templates).
+  const ruleIndexMap = new Map<string, RuleIndexEntry>();
+  const plannedRuleNames = new Set(plan.rules.add_or_update.map((r) => slugify(r.id)));
+
+  // Keep surviving existing rules indexed.
   for (const existingRule of snapshot.existingRules) {
+    if (!existsSync(join(cwd, existingRule.path))) {
+      continue; // Rule was removed above
+    }
     ruleIndexMap.set(existingRule.name, {
       name: existingRule.name,
       path: existingRule.path,
       trigger: existingRule.trigger || `涉及「${existingRule.title || existingRule.name}」相关任务`,
     });
-    const plannedNames = new Set(plan.rules.add_or_update.map((r) => slugify(r.id)));
-    if (!plannedNames.has(existingRule.name)) {
+    if (!plannedRuleNames.has(existingRule.name) && !removedRuleIds.has(existingRule.name)) {
       preserved.push(existingRule.path);
     }
   }
 
   for (const rule of plan.rules.add_or_update) {
     const safeId = slugify(rule.id);
+    if (removedRuleIds.has(safeId)) continue;
     const relPath = `.pi/rules/${safeId}.md`;
     const content = renderRuleMarkdown(rule);
     const outcome = await applyTemplateFile(cwd, relPath, content, ui);
@@ -272,7 +314,6 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
 
-    // If user kept existing file or it's user-owned, preserve its trigger when known.
     const existingRule = snapshot.existingRules.find((r) => r.name === safeId);
     const keepExistingTrigger =
       existingRule &&
@@ -305,13 +346,14 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const nextAgentsMd = mergeAgentsMd(snapshot.existingAgentsMd, agentsManagedBlock);
   recordOutcome("AGENTS.md", writeIfChanged(cwd, "AGENTS.md", nextAgentsMd));
 
-  const hasFileChanges = created.length > 0 || updated.length > 0;
+  const hasFileChanges = created.length > 0 || updated.length > 0 || removed.length > 0;
 
   return {
     mode,
     operationSummary: plan.operation_summary,
     created,
     updated,
+    removed,
     preserved,
     pending,
     conflicts,
@@ -333,6 +375,7 @@ export function formatExecutionReport(report: ExecutionReport): string {
     "",
     `- **已创建 (${report.created.length})**：${report.created.length > 0 ? report.created.join(", ") : "无"}`,
     `- **已更新 (${report.updated.length})**：${report.updated.length > 0 ? report.updated.join(", ") : "无"}`,
+    `- **已移除 (${report.removed.length})**：${report.removed.length > 0 ? report.removed.join(", ") : "无"}`,
     `- **已保留 (${report.preserved.length})**：${report.preserved.length > 0 ? report.preserved.join(", ") : "无"}`,
     `- **待处理 (${report.pending.length})**：${report.pending.length > 0 ? "" : "无"}`,
   ];

@@ -1,18 +1,19 @@
 # pi-project-env
 
-为 [Pi Coding Agent](https://github.com/earendil-works/pi) 提供斜杠命令 `/project-env`，用于通过自然语言在任意项目仓库中初始化或增量更新 AI 开发环境。
+为 [Pi Coding Agent](https://github.com/earendil-works/pi) 提供斜杠命令 `/project-env` 及运行时环境桥接，用于通过自然语言在任意项目仓库中初始化、更新并持续生效 AI 开发环境。
 
 ## 功能特性
 
 - **单命令支持初始化与增量更新**：首次运行按目标初始化；后续运行结合现有配置只修改本次目标涉及的部分。
-- **真实模型规划 + 插件代码确定性执行**：通过 Pi 1.7.0 `ctx.modelRegistry.complete()` 走真实模型调用生成结构化变更方案，再由插件代码完成 Schema 校验、YAML 字段保留合并、标记区合并、记忆库调用、冲突检测与报告。
+- **Pi 运行时主动生效（`before_agent_start` 钩子）**：当项目存在 `.agents-env.yaml` 时，扩展会在每次代理启动前自动将项目目标、已就绪记忆库的真实 CLI 命令与 `.pi/rules/*.md` 触发路由注入 `systemPromptOptions.sections.project_env`，不单靠静态提示词“求模型自觉读”。
+- **真实模型规划 + 插件代码确定性执行**：通过 Pi 1.7.0 `ctx.modelRegistry.complete()` 走真实模型调用生成结构化变更方案，再由插件代码完成 Schema 校验、YAML 字段保留合并、标记区合并、记忆库调用、冲突检测、安全清理与报告。
 - **区分「项目目标」与「本次操作」**：更新请求不会误改写既有 `project.goal`；首次初始化优先从 `README` / 项目清单提取目标，无依据允许留空。
 - **可维护的项目产物**：
   - `AGENTS.md`（保留人工内容，仅更新 `<!-- project-env:begin -->` ~ `<!-- project-env:end -->` 显式标记区）
-  - `.agents-env.yaml`（单一事实源，保留无关配置与未知字段）
-  - `.pi/skills/<skill-name>/SKILL.md`（内置模板随插件分发，空仓库可启动，项目自建文件直接跳过保留）
-  - `.pi/rules/<rule-name>.md`（在 `AGENTS.md` 中以「触发条件 + 存在路径」索引）
-- **记忆库五分支管理**：明确禁用、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复。
+  - `.agents-env.yaml`（单一事实源，保留无关配置与未知字段，无冗余哈希表与双层状态嵌套）
+  - `.pi/skills/<skill-name>/SKILL.md`（内置模板随插件分发，带内联短签名标记；无标记的自管文件直接跳过保留，未改过的模板可静默升级零误报，人工改过的模板冲突时展示 diff 并默认保留；停用或禁用记忆库时自动清理未改过的过期 Skill，避免 Pi 继续发现它）
+  - `.pi/rules/<rule-name>.md`（在 `AGENTS.md` 与运行时上下文中以「触发条件 + 存在路径」索引，支持 `rules.remove` 安全移除）
+- **记忆库五分支管理（真实 Basic Memory 1.1+ 适配）**：明确禁用（不删后端数据）、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复；生成的 `memory-workflow` Skill 绑定真实可执行的 `basic-memory tool search/read/write/recent` 命令与 `bm_*` MCP 指引。
 - **重复运行零变更**：同一目标、同一仓库状态连续执行两次，第二次报告零变更且不重写文件。
 
 ## 安装
@@ -71,12 +72,14 @@ pi install "$(pwd)"
 
 ### Basic Memory 适配器
 
-首个适配器为 `BasicMemoryAdapter`（对接 `basic-memory` CLI 的 `project list` / `project add`）：
+首个适配器为 `BasicMemoryAdapter`，已针对 **Basic Memory 1.1.0** 实测协议实现：
 
+- 列表查询：`basic-memory project list --local --json`（解析 `projects[].name` 与展开 `~` 的 `local_path`）
+- 项目创建：`basic-memory project add <name> <path> --local --no-wait`（并在库目录写入 `.project-env-owner.json` 以便按 `project.id` 幂等识别）
 - 可选环境变量：
-  - `PI_PROJECT_ENV_BASIC_MEMORY_BIN`（默认 `basic-memory`）
+  - `PI_PROJECT_ENV_BASIC_MEMORY_BIN`（默认 `basic-memory`，也支持多参数命令如 `uvx --from basic-memory basic-memory`）
   - `PI_PROJECT_ENV_BASIC_MEMORY_DIR`（默认 `~/basic-memory`）
-- 当本机未安装或后端不可用时，插件不会阻塞其余环境创建，会在 `.agents-env.yaml` 中保留 `memory.mode`、`memory.status: failed` 与建议库名供后续重试；重试时按 `project.id` 查询归属并复用，避免重复建库。
+- 后端不可用时不阻塞其余环境创建，会在 `.agents-env.yaml` 中保留 `memory.mode`、`memory.status: failed` 与建议库名供后续重试。
 
 ## 测试与验证范围
 
@@ -91,29 +94,31 @@ npm test
 
 | 验证维度 | 方式 | 覆盖内容 |
 |---|---|---|
-| 真实 Pi 入口 & 真实模型调用 | `pi install` + 在新仓库运行真实 `/project-env` | 首次初始化、重复运行同一目标严格零变更（SHA-256 一致）、增量新增规则且保留 `project.goal` |
-| 记忆库适配器（真实环境） | `BasicMemoryAdapter` 探测本机 CLI | 本机未安装 `basic-memory`，已验证 `UNAVAILABLE` 降级与失败路径 |
-| 记忆库五分支 & 故障/冲突场景 | `FakeMemoryAdapter`（测试替身）+ Vitest 自动化套件 | 空仓库无记忆库、默认创建并复用、归属不明同名冲突交互选择、绑定 1 写库 + 多只读库、不存在库报错不建库、明确禁用不删后端、后端失败降级与本地中断后按 `project.id` 重试不重复建库、人工修改冲突 diff、YAML 未知字段保留、重复运行零变更 |
+| 真实 Pi 入口 + 真实模型 + 真实 Basic Memory 1.1.0 后端 | `pi install` + 隔离 `HOME` 下运行真实 `/project-env` 与真实 `basic-memory` CLI | 真实建项目库 + 绑定真实只读共享库 `team-shared`、生成可执行 `memory-workflow` Skill、重复运行同一目标严格零变更（SHA-256 一致）、切换禁用记忆库后自动清理 `.pi/skills/memory-workflow/SKILL.md` 且保留真实后端库数据 |
+| 真实 Basic Memory 1.1.0 后端集成测试 | `test/basic-memory-real.test.ts`（隔离 `HOME` 调用真实 `basic-memory` 1.1.0） | 真实健康检查、建库、JSON 列库与归属识别、本地配置中断删除后按 `project.id` 复用恢复、禁用不删后端 |
+| 单元测试 & 故障/冲突场景测试 | `test/unit.test.ts` + `test/integration.test.ts`（`FakeMemoryAdapter` 替身） | 空仓库无记忆库、默认 `create_project` 创建与归属不明同名冲突交互选择、缺失库报错不建库、后端不可用降级与失败重试、已有 `AGENTS.md` 与未知 YAML 字段保留、更新不改写 `project.goal`、纯净模板升级零误报冲突、人工修改冲突 diff 展示与选择、`rules.remove` 真实删除、`before_agent_start` 运行时上下文注入 |
 
-## 开发与仓库结构
+## 仓库结构
 
 ```text
-├── extensions/project-env.ts   # Pi 1.7.0 扩展入口（/project-env、UI、报告、ctx.reload）
+├── extensions/project-env.ts       # Pi 1.7.0 扩展入口（/project-env、before_agent_start、UI、ctx.reload）
 ├── src/
-│   ├── types.ts                # 配置、变更方案与报告类型
-│   ├── config.ts               # 稳定 project.id、默认策略、YAML 读写与未知字段合并
-│   ├── scanner.ts              # 仓库扫描器
-│   ├── planner.ts              # LLM 结构化规划器与安全校验
-│   ├── templates.ts            # 内置模板（AGENTS 标记区、条件化 Skills、Rules）
-│   ├── files.ts                # AGENTS.md 标记区合并、冲突行 diff 与写入保护
-│   ├── runner.ts               # 端到端编排与报告格式化
+│   ├── types.ts                    # 配置、变更方案与报告类型
+│   ├── config.ts                   # 稳定 project.id、默认策略、YAML 读写与未知字段合并
+│   ├── scanner.ts                  # 仓库扫描器
+│   ├── planner.ts                  # LLM 结构化规划器与安全校验
+│   ├── templates.ts                # 内置模板（含内联签名、真实 Basic Memory CLI 命令）
+│   ├── files.ts                    # AGENTS.md 标记区合并、零误报冲突检测、安全清理
+│   ├── runtime.ts                  # before_agent_start 运行时上下文构建器
+│   ├── runner.ts                   # 端到端编排与报告格式化
 │   └── memory/
-│       ├── adapter.ts          # MemoryAdapter 接口 + BasicMemoryAdapter
-│       ├── resolver.ts         # 记忆库五分支决策与 project.id 幂等复用
-│       └── fake-adapter.ts     # 可测试替身适配器
+│       ├── adapter.ts              # MemoryAdapter 接口 + BasicMemoryAdapter (v1.1+)
+│       ├── resolver.ts             # 记忆库五分支决策与 project.id 幂等复用
+│       └── fake-adapter.ts         # 可测试替身适配器
 └── test/
     ├── unit.test.ts
-    └── integration.test.ts
+    ├── integration.test.ts
+    └── basic-memory-real.test.ts   # 真实 Basic Memory 1.1.0 后端 E2E 测试
 ```
 
 ## License

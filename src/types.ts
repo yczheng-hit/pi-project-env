@@ -122,6 +122,7 @@ export interface ExecutionReport {
   operationSummary: string;
   created: string[];
   updated: string[];
+  removed: string[];
   preserved: string[];
   pending: string[];
   conflicts: ConflictDetail[];

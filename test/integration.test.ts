@@ -279,6 +279,9 @@ describe("/project-env integration scenarios", () => {
     expect(disabled.config.memory?.status).toBe("disabled");
     // Backend data untouched
     expect(adapter.getAllStoresForTest().some((s) => s.name === "existing-project-mem")).toBe(true);
+    // Stale memory-workflow skill MUST be removed from disk so Pi no longer auto-discovers it!
+    expect(existsSync(join(cwd, ".pi/skills/memory-workflow/SKILL.md"))).toBe(false);
+    expect(disabled.removed).toContain(".pi/skills/memory-workflow/SKILL.md");
     // AGENTS.md must not instruct querying/writing memory
     const agents = readFileSync(join(cwd, "AGENTS.md"), "utf8");
     expect(agents).not.toContain("memory-workflow");
@@ -666,5 +669,112 @@ describe("/project-env integration scenarios", () => {
     await registeredHandler!("建立最小开发环境，不用记忆库", ctx);
     expect(completeSpy).toHaveBeenCalledTimes(2);
     expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("10. normal template upgrade updates silently without false conflict, removes rules cleanly, and injects runtime context via before_agent_start", async () => {
+    const cwd = makeTempRepo();
+    writeFileSync(join(cwd, "README.md"), "# Order API\n", "utf8");
+    const adapter = new FakeMemoryAdapter({
+      initialStores: [{ name: "team-shared" }],
+    });
+
+    // Step 1: Init with README.md, one rule, and team-shared read-only memory
+    const init = await runProjectEnv({
+      cwd,
+      userGoal: "初始化环境，优先用仓库文档，绑定只读团队库 team-shared，增加 api-rule",
+      adapter,
+      completer: staticCompleter({
+        operation_summary: "初始化环境",
+        project: { name: "order-api", goal_action: "set", goal: "订单网关 API" },
+        knowledge: { action: "set", sources: [{ type: "repo_doc", path: "README.md" }] },
+        memory: { intent: "bind", read_only_stores: ["team-shared"] },
+        skills: { enable: ["repo-docs-guide", "dev-workflow"], disable: [], custom: [] },
+        rules: {
+          add_or_update: [
+            {
+              id: "api-rule",
+              title: "API 规范",
+              trigger: "修改 REST 路由",
+              summary: "保持向后兼容",
+              guidelines: ["禁止破坏字段类型"],
+            },
+          ],
+          remove: [],
+        },
+        project_requirements: { action: "set", items: [] },
+      }),
+    });
+    expect(init.created).toContain(".pi/skills/repo-docs-guide/SKILL.md");
+    expect(init.created).toContain(".pi/skills/memory-workflow/SKILL.md");
+    expect(init.created).toContain(".pi/rules/api-rule.md");
+
+    // Verify memory-workflow skill contains real executable Basic Memory CLI commands
+    const memSkill = readFileSync(join(cwd, ".pi/skills/memory-workflow/SKILL.md"), "utf8");
+    expect(memSkill).toContain('tool search "<关键词>" --project "team-shared" --local --json');
+
+    // Step 2: Repo gains a new doc (docs/arch.md) + plan removes api-rule.
+    // Because repo-docs-guide was NOT manually modified, it must upgrade silently with ZERO false conflicts!
+    mkdirSync(join(cwd, "docs"), { recursive: true });
+    writeFileSync(join(cwd, "docs", "arch.md"), "# Architecture\n", "utf8");
+
+    const selectSpy = vi.fn(async () => undefined);
+    const upgradeUi: UIHandler = {
+      hasUI: true,
+      input: vi.fn(async () => undefined),
+      select: selectSpy,
+      confirm: vi.fn(async () => false),
+      notify: vi.fn(),
+    };
+
+    const upgraded = await runProjectEnv({
+      cwd,
+      userGoal: "同步新增文档 docs/arch.md 并移除旧规则 api-rule",
+      adapter,
+      ui: upgradeUi,
+      completer: staticCompleter({
+        operation_summary: "同步仓库文档并移除 api-rule",
+        project: { goal_action: "keep" },
+        knowledge: {
+          action: "merge",
+          sources: [{ type: "repo_doc", path: "docs/arch.md" }],
+        },
+        memory: { intent: "unspecified" },
+        skills: { enable: ["repo-docs-guide", "dev-workflow"], disable: [], custom: [] },
+        rules: { add_or_update: [], remove: ["api-rule"] },
+        project_requirements: { action: "keep", items: [] },
+      }),
+    });
+
+    // Zero false conflict prompts during clean template upgrade!
+    expect(selectSpy).not.toHaveBeenCalled();
+    expect(upgraded.conflicts).toEqual([]);
+    expect(upgraded.updated).toContain(".pi/skills/repo-docs-guide/SKILL.md");
+    expect(readFileSync(join(cwd, ".pi/skills/repo-docs-guide/SKILL.md"), "utf8")).toContain(
+      "docs/arch.md",
+    );
+
+    // Rule removal actually deletes untouched template file and drops it from AGENTS.md
+    expect(upgraded.removed).toContain(".pi/rules/api-rule.md");
+    expect(existsSync(join(cwd, ".pi/rules/api-rule.md"))).toBe(false);
+    expect(readFileSync(join(cwd, "AGENTS.md"), "utf8")).not.toContain(".pi/rules/api-rule.md");
+
+    // Step 3: Verify before_agent_start runtime hook surfaces .agents-env.yaml & active memory into Pi prompt sections
+    let beforeStartHandler: ((event: any, ctx: any) => void) | undefined;
+    projectEnvExtension({
+      on(eventName, handler) {
+        if (eventName === "before_agent_start") beforeStartHandler = handler;
+      },
+      registerCommand() {},
+      sendMessage() {},
+    });
+    expect(beforeStartHandler).toBeDefined();
+
+    const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+    beforeStartHandler!(event, { cwd });
+    const runtimeSection = event.systemPromptOptions.sections["project_env"];
+    expect(runtimeSection).toContain("order-api");
+    expect(runtimeSection).toContain("订单网关 API");
+    expect(runtimeSection).toContain("read_only=[team-shared]");
+    expect(runtimeSection).toContain("tool search");
   });
 });
