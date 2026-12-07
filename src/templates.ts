@@ -3,8 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_FILENAME, slugify } from "./config.js";
 import { TEMPLATE_MARKER_PREFIX } from "./scanner.js";
-import type { AgentsEnvConfig, CustomSkillSpec, RuleSpec } from "./types.js";
-
+import type { AgentsEnvConfig, CustomSkillSpec, ParentProjectInfo, RuleSpec } from "./types.js";
 export const AGENTS_BEGIN_MARKER = "<!-- project-env:begin -->";
 export const AGENTS_END_MARKER = "<!-- project-env:end -->";
 
@@ -173,18 +172,51 @@ export interface RenderAgentsBlockInput {
   cwd: string;
   config: AgentsEnvConfig;
   projectGoal: string;
+  parentPath?: string;
+  parentInfo?: ParentProjectInfo;
   requirements: string[];
   rules: RuleIndexEntry[];
 }
 
 export function renderAgentsManagedBlock(input: RenderAgentsBlockInput): string {
-  const { cwd, config, projectGoal, requirements, rules } = input;
+  const { cwd, config, projectGoal, parentPath, parentInfo, requirements, rules } = input;
   const lines: string[] = [AGENTS_BEGIN_MARKER, ""];
 
   // Section 1: Project Goal (single source of truth directly in AGENTS.md)
   lines.push("## 项目目标", "");
   lines.push(projectGoal.trim() || "（暂未设置）");
   lines.push("");
+
+  // Optional Section: Parent project relationship (subprojects only)
+  if (parentPath) {
+    lines.push("## 父项目关系", "");
+    if (parentPath === "auto" || !parentInfo) {
+      lines.push(
+        "- 当前目录为子项目。开展任务前，请从当前目录逐级向上查找父项目根目录（优先匹配 `.agents-env.yaml`、`AGENTS.md` 或 `.git`）。",
+      );
+      lines.push(
+        "- 优先级：本子目录的配置与规则优先于父项目；未单独约定的部分沿用父项目规范。",
+      );
+    } else {
+      lines.push(
+        `- 当前目录为子项目，父项目目录位于 \`${parentPath}\`（若目录层级变化，可逐级向上查找最近的 \`.agents-env.yaml\`、\`AGENTS.md\` 或 \`.git\` 根目录）。`,
+      );
+      const entries: string[] = [];
+      if (parentInfo.hasConfig) {
+        entries.push(`\`${parentPath}/${CONFIG_FILENAME}\``);
+      }
+      if (parentInfo.hasRulesDir) {
+        entries.push(`\`${parentPath}/.pi/rules/\``);
+      }
+      if (entries.length > 0) {
+        lines.push(`- 父项目配置与规则入口：${entries.join("、")}。`);
+      }
+      lines.push(
+        "- 优先级：本子目录的 `AGENTS.md` 与 `.pi/rules/` 优先于父项目；未单独约定的部分沿用父项目规范。",
+      );
+    }
+    lines.push("");
+  }
 
   // Section 2: Project-specific requirements (only if present)
   if (requirements.length > 0) {

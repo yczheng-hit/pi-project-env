@@ -95,6 +95,7 @@ export interface MergeConfigInput {
   existing?: AgentsEnvConfig;
   projectId: string;
   projectName: string;
+  projectParent?: string;
   knowledgeAction: "keep" | "set" | "merge";
   knowledgeSources: KnowledgeSource[];
   memory: MemoryConfig;
@@ -113,11 +114,14 @@ export function mergeAgentsEnvConfig(input: MergeConfigInput): AgentsEnvConfig {
       : {};
   const { goal: _legacyGoal, ...restProject } = existingProject;
 
-  const mergedProject = {
+  const mergedProject: AgentsEnvConfig["project"] = {
     ...restProject,
     id: input.existing?.project?.id || input.projectId,
     name: input.projectName || input.existing?.project?.name || "project",
   };
+  if (input.projectParent) {
+    mergedProject.parent = input.projectParent;
+  }
 
   let mergedKnowledge = input.existing?.knowledge
     ? { ...input.existing.knowledge }

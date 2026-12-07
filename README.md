@@ -13,6 +13,7 @@
   - `.agents-env.yaml`（纯机器结构化配置：`schema_version`、`project.{id, name}`、`knowledge`、`memory`，保留无关与未知字段）
   - `.pi/skills/<skill-name>/SKILL.md`（默认允许为空，不强塞泛化样板 Skill；仅在记忆库就绪时自动生成绑定真实 Basic Memory 命令的 `memory-workflow`，或按用户明确要求生成项目专属流程 Skill；带内联短签名标记以零误报区分正常升级与人工修改冲突，停用/禁用记忆库时自动清理未改动文件）
   - `.pi/rules/<rule-name>.md`（在 `AGENTS.md` 与运行时上下文中以「触发条件 + 存在路径」索引，支持 `rules.remove` 安全移除）
+- **子目录 / 子项目支持**：在 monorepo 或嵌套子目录中声明为子项目时，自动向上探测最近父项目并写入相对路径 `project.parent`（未探测到则写 `auto` 并在 `AGENTS.md` 写入逐级向上查找指引）；`AGENTS.md` 仅输出精简的 `## 父项目关系`（不重复 Pi 原生已自动加载的上级 `AGENTS.md`），同时 `before_agent_start` 会把父项目 `.pi/rules/*.md` 换算为相对当前子目录的可读路径合并注入（同名规则子覆盖父）。
 - **记忆库五分支管理（真实 Basic Memory 1.1+ 适配）**：明确禁用（不删后端数据）、绑定已有写库与多个只读依赖库、按稳定 `project.id` 创建并幂等复用、默认策略（`disabled` / `create_project`，默认 `disabled`）、后端不可用降级与失败/中断重试恢复。
 - **重复运行零变更**：同一目标、同一仓库状态连续执行两次，第二次报告零变更且不重写文件。
 ## 安装

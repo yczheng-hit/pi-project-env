@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   CONFIG_FILENAME,
   deriveProjectId,
@@ -12,7 +12,7 @@ import { applyTemplateFile, mergeAgentsMd, removeTemplateFile, writeIfChanged } 
 import { BasicMemoryAdapter, type MemoryAdapter } from "./memory/adapter.js";
 import { resolveMemory } from "./memory/resolver.js";
 import { generateEnvPlan, type ModelCompleter } from "./planner.js";
-import { scanRepository } from "./scanner.js";
+import { inspectParentDir, scanRepository } from "./scanner.js";
 import {
   isMemoryReady,
   renderAgentsManagedBlock,
@@ -109,6 +109,48 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const projectName = plan.project.name || snapshot.existingConfig?.project?.name || snapshot.dirName;
   const projectGoal = computeFinalGoal(snapshot, plan.project.goal_action, plan.project.goal);
 
+  const subprojectWarnings: string[] = [];
+  let projectParent: string | undefined;
+  let resolvedParentInfo = snapshot.detectedParent;
+
+  if (plan.project.is_subproject || snapshot.existingConfig?.project?.parent) {
+    const requestedParent = plan.project.parent_path?.trim();
+    if (requestedParent && requestedParent !== "auto") {
+      const inspected = inspectParentDir(cwd, resolve(cwd, requestedParent));
+      if (inspected) {
+        projectParent = inspected.relativePath;
+        resolvedParentInfo = inspected;
+      } else {
+        subprojectWarnings.push(
+          `指定的父目录 "${requestedParent}" 不存在或不是目录，已回退为自动探测。`,
+        );
+      }
+    }
+
+    if (!projectParent) {
+      const existingParent = snapshot.existingConfig?.project?.parent;
+      if (existingParent && existingParent !== "auto") {
+        const inspected = inspectParentDir(cwd, resolve(cwd, existingParent));
+        if (inspected) {
+          projectParent = inspected.relativePath;
+          resolvedParentInfo = inspected;
+        }
+      }
+    }
+
+    if (!projectParent && snapshot.detectedParent) {
+      projectParent = snapshot.detectedParent.relativePath;
+      resolvedParentInfo = snapshot.detectedParent;
+    }
+
+    if (!projectParent) {
+      projectParent = "auto";
+      resolvedParentInfo = undefined;
+      subprojectWarnings.push(
+        "未在当前目录的上级探测到父项目（.agents-env.yaml / AGENTS.md / .git），已记录 parent: auto 并在 AGENTS.md 写入逐级向上查找指引。",
+      );
+    }
+  }
   // 4. Resolve memory backend decision
   const memoryResult = await resolveMemory({
     isInitialized: snapshot.isInitialized,
@@ -128,6 +170,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     existing: snapshot.existingConfig,
     projectId,
     projectName,
+    projectParent,
     knowledgeAction: plan.knowledge.action,
     knowledgeSources: plan.knowledge.sources,
     memory: memoryResult.memory,
@@ -138,7 +181,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   const removed: string[] = [];
   const preserved: string[] = [];
   const pending: string[] = [...memoryResult.pending];
-  const warnings: string[] = [...memoryResult.warnings];
+  const warnings: string[] = [...subprojectWarnings, ...memoryResult.warnings];
   const conflicts: ConflictDetail[] = [];
 
   const recordOutcome = (relPath: string, status: "created" | "updated" | "preserved") => {
@@ -281,6 +324,8 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     cwd,
     config: mergedConfig,
     projectGoal,
+    parentPath: projectParent,
+    parentInfo: resolvedParentInfo,
     requirements: mergedRequirements,
     rules: [...ruleIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
   });

@@ -33,6 +33,10 @@ const SYSTEM_PROMPT = `你是 Pi Coding Agent 插件 /project-env 的环境规�
    - 如果某条规则或要求在当前仓库中已经存在且本次目标并未要求修改它，请保持现状（不要为了换措辞而重复改写已有规则、目标或需求！）。
 5. 幂等性（非常重要）：
    - 如果现有配置、项目目标、Skills、Rules 和项目要求已经完全满足用户本次输入的目标，请输出保持现状的方案：project.goal_action="keep"，knowledge.action="keep"，project_requirements.action="keep"，rules.add_or_update=[]，skills.custom=[]。
+6. 子目录 / 子项目判定（仅在明确提及时启用）：
+   - 仅当用户明确说明当前目录是“子目录”、“子项目”、“子模块”或归属于某个父项目（或已有 existing_env.config.project.parent）时，设 project.is_subproject = true；普通独立项目保持 false。
+   - 若用户明确给出了父目录相对路径，填入 project.parent_path；否则留空，由插件自动探测相对路径（未探测到则记录 "auto"）。
+   - 若用户同时明确要求查询/复用父项目记忆库且 repo.detectedParent.memory_write_store 存在，可将其加入 memory.read_only_stores 并设 memory.intent = "bind"；若用户未提及记忆库，保持 memory.intent = "unspecified"（保守不自动连接父库）。
 
 仅输出一个合法 JSON 对象，不要包含额外解释文本，schema 如下：
 {
@@ -41,7 +45,9 @@ const SYSTEM_PROMPT = `你是 Pi Coding Agent 插件 /project-env 的环境规�
     "name": "可选项目名称",
     "goal_action": "keep | set | clear",
     "goal": "当 goal_action=set 时提供，无依据可为空字符串",
-    "goal_explicitly_requested": false
+    "goal_explicitly_requested": false,
+    "is_subproject": false,
+    "parent_path": "可选，仅用户显式指定父目录相对路径时填写"
   },
   "knowledge": {
     "action": "keep | set | merge",
@@ -88,6 +94,18 @@ export function buildPlannerUserPrompt(userGoal: string, snapshot: RepoSnapshot)
       docs: snapshot.docs,
       readmeExcerpt: snapshot.readmeExcerpt?.slice(0, 1500),
       manifestSummary: snapshot.manifestSummary?.slice(0, 1000),
+      detectedParent: snapshot.detectedParent
+        ? {
+            relativePath: snapshot.detectedParent.relativePath,
+            hasConfig: snapshot.detectedParent.hasConfig,
+            hasAgentsMd: snapshot.detectedParent.hasAgentsMd,
+            hasRulesDir: snapshot.detectedParent.hasRulesDir,
+            memory_write_store:
+              snapshot.detectedParent.config?.memory?.status === "ready"
+                ? snapshot.detectedParent.config.memory.write_store
+                : undefined,
+          }
+        : null,
     },
     existing_env: {
       config: snapshot.existingConfig ?? null,
@@ -168,7 +186,14 @@ export function validateAndNormalizePlan(rawObj: unknown, snapshot: RepoSnapshot
     typeof rawProj.name === "string" && rawProj.name.trim()
       ? rawProj.name.trim()
       : snapshot.existingConfig?.project?.name || snapshot.dirName;
-
+  const is_subproject =
+    typeof rawProj.is_subproject === "boolean"
+      ? rawProj.is_subproject
+      : Boolean(snapshot.existingConfig?.project?.parent);
+  const parent_path =
+    typeof rawProj.parent_path === "string" && rawProj.parent_path.trim()
+      ? rawProj.parent_path.trim()
+      : undefined;
   // 2. Knowledge section + path existence verification
   const rawKnowledge = (
     obj.knowledge && typeof obj.knowledge === "object" ? obj.knowledge : {}
@@ -295,6 +320,8 @@ export function validateAndNormalizePlan(rawObj: unknown, snapshot: RepoSnapshot
       goal_action,
       goal,
       goal_explicitly_requested,
+      is_subproject,
+      parent_path,
     },
     knowledge: {
       action: kAction,

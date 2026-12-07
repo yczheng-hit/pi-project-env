@@ -7,6 +7,7 @@ import { deriveMemoryStoreName, deriveProjectId, parseConfigYaml, serializeConfi
 import { FakeMemoryAdapter } from "../src/memory/fake-adapter.js";
 import type { ModelCompleter } from "../src/planner.js";
 import { runProjectEnv } from "../src/runner.js";
+import { buildRuntimePromptSection } from "../src/runtime.js";
 import type { UIHandler } from "../src/types.js";
 
 const tempDirs: string[] = [];
@@ -780,5 +781,133 @@ describe("/project-env integration scenarios", () => {
     const runtimeSection = event.systemPromptOptions.sections["project_env"];
     expect(runtimeSection).toContain("read_only=[team-shared, platform-arch]");
     expect(runtimeSection).toContain("tool search");
+  });
+
+  it("11. subproject auto-detects parent relative path, inherits parent rules with child override, and stays idempotent", async () => {
+    const monorepo = makeTempRepo("project-env-mono-");
+    mkdirSync(join(monorepo, ".git"), { recursive: true });
+    mkdirSync(join(monorepo, ".pi", "rules"), { recursive: true });
+    writeFileSync(join(monorepo, "AGENTS.md"), "# Monorepo Root Guide\n", "utf8");
+    writeFileSync(
+      join(monorepo, ".agents-env.yaml"),
+      serializeConfigYaml({
+        schema_version: 1,
+        project: { id: "mono-root-123456", name: "mono-root" },
+        memory: { mode: "disabled", status: "disabled" },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(monorepo, ".pi", "rules", "parent-security.md"),
+      "# 父级安全规则\n\n- 触发条件：修改鉴权或加密模块\n\n禁止硬编码密钥。\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(monorepo, ".pi", "rules", "shared-style.md"),
+      "# 父级代码风格\n\n- 触发条件：新增源码文件\n\n遵循父级约定。\n",
+      "utf8",
+    );
+
+    const childDir = join(monorepo, "apps", "order-svc");
+    mkdirSync(childDir, { recursive: true });
+    writeFileSync(join(childDir, "README.md"), "# Order Service\n", "utf8");
+
+    const adapter = new FakeMemoryAdapter();
+    const childPlan = {
+      operation_summary: "初始化子项目 order-svc 的 AI 开发环境",
+      project: {
+        name: "order-svc",
+        goal_action: "set",
+        goal: "订单子服务",
+        is_subproject: true,
+      },
+      knowledge: { action: "set", sources: [{ type: "repo_doc", path: "README.md" }] },
+      memory: { intent: "unspecified" },
+      skills: { enable: [], disable: [], custom: [] },
+      rules: {
+        add_or_update: [
+          {
+            id: "shared-style",
+            title: "子项目代码风格覆盖",
+            trigger: "修改 order-svc 源码",
+            summary: "子项目覆盖父级风格",
+            guidelines: ["优先使用子项目 ESLint 配置"],
+          },
+        ],
+        remove: [],
+      },
+      project_requirements: { action: "set", items: [] },
+    };
+
+    const first = await runProjectEnv({
+      cwd: childDir,
+      userGoal: "这是 monorepo 下的子目录，为 order-svc 建立开发环境",
+      adapter,
+      completer: staticCompleter(childPlan),
+    });
+
+    // Relative path recorded in .agents-env.yaml
+    expect(first.config.project.parent).toBe("../..");
+    // Conservative memory policy preserved (disabled)
+    expect(first.config.memory?.mode).toBe("disabled");
+
+    // AGENTS.md writes lean ## 父项目关系 without repeating Pi's native parent AGENTS.md loading
+    const agents = readFileSync(join(childDir, "AGENTS.md"), "utf8");
+    expect(agents).toContain("## 父项目关系");
+    expect(agents).toContain("`../..`");
+    expect(agents).toContain("`../../.agents-env.yaml`");
+    expect(agents).toContain("`../../.pi/rules/`");
+    expect(agents).not.toContain("../../AGENTS.md");
+
+    // Runtime hook resolves parent .pi/rules to relative paths from childDir, with child overriding shared-style
+    const runtimeSection = buildRuntimePromptSection(childDir);
+    expect(runtimeSection).toBeDefined();
+    expect(runtimeSection).toContain("`../../.pi/rules/parent-security.md` (inherited from parent project)");
+    expect(runtimeSection).toContain("`.pi/rules/shared-style.md`");
+    expect(runtimeSection).not.toContain("../../.pi/rules/shared-style.md");
+
+    // Repeat run with same goal stays strictly zero-change
+    const second = await runProjectEnv({
+      cwd: childDir,
+      userGoal: "这是 monorepo 下的子目录，为 order-svc 建立开发环境",
+      adapter,
+      completer: staticCompleter({
+        operation_summary: "保持子项目配置现状",
+        project: { goal_action: "keep", is_subproject: true },
+        knowledge: { action: "keep", sources: [] },
+        memory: { intent: "unspecified" },
+        skills: { enable: [], disable: [], custom: [] },
+        rules: { add_or_update: [], remove: [] },
+        project_requirements: { action: "keep", items: [] },
+      }),
+    });
+    expect(second.hasFileChanges).toBe(false);
+    expect(second.config.project.parent).toBe("../..");
+  });
+
+  it("12. subproject falls back to parent: auto and upward search guidance when no ancestor project exists", async () => {
+    const isolatedDir = makeTempRepo("project-env-orphan-sub-");
+    const adapter = new FakeMemoryAdapter();
+
+    const report = await runProjectEnv({
+      cwd: isolatedDir,
+      userGoal: "这是一个子目录，初始化开发环境",
+      adapter,
+      completer: staticCompleter({
+        operation_summary: "初始化子目录开发环境",
+        project: { name: "orphan-sub", goal_action: "set", goal: "子模块", is_subproject: true },
+        knowledge: { action: "set", sources: [] },
+        memory: { intent: "unspecified" },
+        skills: { enable: [], disable: [], custom: [] },
+        rules: { add_or_update: [], remove: [] },
+        project_requirements: { action: "set", items: [] },
+      }),
+    });
+
+    expect(report.config.project.parent).toBe("auto");
+    expect(report.warnings.some((w) => w.includes("parent: auto"))).toBe(true);
+    const agents = readFileSync(join(isolatedDir, "AGENTS.md"), "utf8");
+    expect(agents).toContain("## 父项目关系");
+    expect(agents).toContain("逐级向上查找父项目根目录");
   });
 });

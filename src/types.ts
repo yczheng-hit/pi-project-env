@@ -23,7 +23,17 @@ export interface MemoryConfig {
 export interface ProjectConfig {
   id: string;
   name: string;
+  parent?: string;
   [key: string]: unknown;
+}
+
+export interface ParentProjectInfo {
+  relativePath: string;
+  absPath: string;
+  hasConfig: boolean;
+  hasAgentsMd: boolean;
+  hasRulesDir: boolean;
+  config?: AgentsEnvConfig;
 }
 
 export interface AgentsEnvConfig {
@@ -59,6 +69,8 @@ export interface EnvPlan {
     goal_action: "keep" | "set" | "clear";
     goal?: string;
     goal_explicitly_requested?: boolean;
+    is_subproject?: boolean;
+    parent_path?: string;
   };
   knowledge: {
     action: "keep" | "set" | "merge";
@@ -90,6 +102,7 @@ export interface RepoSnapshot {
   isEmptyRepo: boolean;
   dirName: string;
   gitRemote?: string;
+  detectedParent?: ParentProjectInfo;
   existingConfig?: AgentsEnvConfig;
   existingConfigRaw?: string;
   existingAgentsMd?: string;

@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { CONFIG_FILENAME, parseConfigYaml } from "./config.js";
-import type { RepoSnapshot } from "./types.js";
+import type { ParentProjectInfo, RepoSnapshot } from "./types.js";
 
 export const TEMPLATE_MARKER_PREFIX = "<!-- project-env:template";
 
@@ -219,8 +220,8 @@ function scanExistingSkills(cwd: string): RepoSnapshot["existingSkills"] {
   return results;
 }
 
-function scanExistingRules(cwd: string): RepoSnapshot["existingRules"] {
-  const rulesDir = join(cwd, ".pi", "rules");
+export function scanRulesInDir(dir: string): RepoSnapshot["existingRules"] {
+  const rulesDir = join(dir, ".pi", "rules");
   if (!existsSync(rulesDir)) return [];
   const results: RepoSnapshot["existingRules"] = [];
   let entries: string[] = [];
@@ -248,6 +249,85 @@ function scanExistingRules(cwd: string): RepoSnapshot["existingRules"] {
   return results;
 }
 
+const WORKSPACE_ROOT_MARKERS = ["pnpm-workspace.yaml", "turbo.json", "nx.json", "lerna.json"];
+
+export function inspectParentDir(cwd: string, candidateDir: string): ParentProjectInfo | undefined {
+  const absCwd = resolve(cwd);
+  const absCandidate = resolve(candidateDir);
+  if (absCandidate === absCwd || !existsSync(absCandidate)) return undefined;
+  try {
+    if (!statSync(absCandidate).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  const configRaw = readFileSafe(join(absCandidate, CONFIG_FILENAME), 65_536);
+  const config = configRaw ? parseConfigYaml(configRaw) : undefined;
+  const hasConfig = Boolean(config);
+  const hasAgentsMd = existsSync(join(absCandidate, "AGENTS.md"));
+  const rulesDirPath = join(absCandidate, ".pi", "rules");
+  let hasRulesDir = false;
+  if (existsSync(rulesDirPath)) {
+    try {
+      hasRulesDir = statSync(rulesDirPath).isDirectory();
+    } catch {
+      hasRulesDir = false;
+    }
+  }
+
+  const relPath = relative(absCwd, absCandidate).split("\\").join("/") || ".";
+  return {
+    relativePath: relPath,
+    absPath: absCandidate,
+    hasConfig,
+    hasAgentsMd,
+    hasRulesDir,
+    config,
+  };
+}
+
+/**
+ * Walks up ancestor directories from `cwd` to locate the nearest parent project.
+ * Priority: `.agents-env.yaml` > `AGENTS.md` > `.git` or workspace root.
+ * Stops at the git root (or home directory / max 6 levels) so it never escapes the repo boundary.
+ */
+export function detectParentProject(cwd: string): ParentProjectInfo | undefined {
+  const absCwd = resolve(cwd);
+  const home = resolve(homedir());
+  let current = dirname(absCwd);
+  let bestAgents: ParentProjectInfo | undefined;
+  let bestRoot: ParentProjectInfo | undefined;
+
+  for (let depth = 0; depth < 6; depth++) {
+    if (!current || current === absCwd) break;
+
+    const info = inspectParentDir(absCwd, current);
+    if (info) {
+      if (info.hasConfig) {
+        return info;
+      }
+      if (!bestAgents && info.hasAgentsMd) {
+        bestAgents = info;
+      }
+      const isGitRoot = existsSync(join(current, ".git"));
+      const isWorkspaceRoot = WORKSPACE_ROOT_MARKERS.some((m) => existsSync(join(current, m)));
+      if (!bestRoot && (isGitRoot || isWorkspaceRoot)) {
+        bestRoot = info;
+      }
+      if (isGitRoot) {
+        break;
+      }
+    }
+
+    if (current === home) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  return bestAgents ?? bestRoot;
+}
+
 export function scanRepository(cwd: string): RepoSnapshot {
   const configPath = join(cwd, CONFIG_FILENAME);
   const existingConfigRaw = readFileSafe(configPath, 65_536);
@@ -272,13 +352,14 @@ export function scanRepository(cwd: string): RepoSnapshot {
     isEmptyRepo: topVisibleEntries.length === 0,
     dirName: basename(cwd),
     gitRemote: detectGitRemote(cwd),
+    detectedParent: detectParentProject(cwd),
     existingConfig,
     existingConfigRaw,
     existingAgentsMd,
     existingProjectGoal: parseExistingProjectGoal(existingAgentsMd, existingConfig),
     existingAgentsRequirements: parseExistingRequirements(existingAgentsMd),
     existingSkills: scanExistingSkills(cwd),
-    existingRules: scanExistingRules(cwd),
+    existingRules: scanRulesInDir(cwd),
     docs,
     readmeExcerpt,
     detectedStack: stack,
