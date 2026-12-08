@@ -260,13 +260,17 @@ function createPiModelCompleter(ctx: PiExtensionContext): ModelCompleter {
   };
 }
 
-function createUIHandler(ctx: PiExtensionContext): UIHandler {
+function createUIHandler(
+  ctx: PiExtensionContext,
+  showPreview?: (title: string, lines: string[]) => void,
+): UIHandler {
   return {
     hasUI: ctx.hasUI,
     input: (prompt, placeholder) => ctx.ui.input(prompt, placeholder),
     select: (title, options) => ctx.ui.select(title, options),
     confirm: (title, message) => ctx.ui.confirm(title, message),
     notify: (message, level) => ctx.ui.notify(message, level),
+    showPreview,
   };
 }
 
@@ -500,7 +504,11 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
         const result = await applySuggestionsOneByOne(
           ctx.cwd,
           itemsToReview,
-          createUIHandler(ctx),
+          createUIHandler(ctx, (title, lines) => {
+            if (pi.appendEntry && pi.registerEntryRenderer) {
+              pi.appendEntry<CardEntryData>(ENTRY_CARD, { title, lines });
+            }
+          }),
         );
 
         persistQueue([]);
@@ -570,7 +578,11 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
           cwd: ctx.cwd,
           userGoal,
           completer: createPiModelCompleter(ctx),
-          ui: createUIHandler(ctx),
+          ui: createUIHandler(ctx, (title, lines) => {
+            if (pi.appendEntry && pi.registerEntryRenderer) {
+              pi.appendEntry<CardEntryData>(ENTRY_CARD, { title, lines });
+            }
+          }),
           // Interactive runs enforce per-item approval before adding/updating Skills or Rules.
           confirmArtifacts: ctx.hasUI,
         });

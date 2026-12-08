@@ -170,12 +170,20 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
       hasUI: true,
       ui: {
         input: vi.fn(),
-        // Approve item 1 (Rule), skip item 2 (Skill) -> tests per-item confirmation!
-        select: vi.fn(async (_title: string, options: string[]) => {
-          if (options[0]?.includes("public-api-compat")) return options[0];
-          return options[1]; // skip release-check
+        select: vi.fn(async () => undefined),
+        // Approve item 1 (Rule), skip item 2 (Skill) -> tests per-item confirmation with full content!
+        confirm: vi.fn(async (title: string, message: string) => {
+          if (title.includes("public-api-compat")) {
+            expect(message).toContain("--- 拟创建内容 ---");
+            expect(message).toContain("# 公共 API 兼容性约束");
+            expect(message).toContain("触发条件：修改对外导出函数或接口类型");
+            expect(message).toContain("新增参数必须可选");
+            return true;
+          }
+          expect(message).toContain("--- 拟创建内容 ---");
+          expect(message).toContain("release-check");
+          return false; // skip release-check
         }),
-        confirm: vi.fn(async () => false),
         notify: vi.fn(),
         setWidget: (key: string, content: string[] | undefined) => {
           widgetUpdates.push({ key, content });
@@ -212,10 +220,12 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
     );
     const renderedLines = comp.render(60);
     expect(renderedLines.join("\n")).toContain("/project-env apply");
+    expect(renderedLines.join("\n")).toContain("公共 API 兼容性约束");
+    expect(renderedLines.join("\n")).toContain("新增参数必须可选");
 
     // 2. /project-env apply walks through items one-by-one (approves rule, skips skill)
     await commandHandler!("apply", baseCtx);
-    expect(baseCtx.ui.select).toHaveBeenCalledTimes(2);
+    expect(baseCtx.ui.confirm).toHaveBeenCalledTimes(2);
     expect(existsSync(join(cwd, ".pi/rules/public-api-compat.md"))).toBe(true);
     expect(existsSync(join(cwd, ".pi/skills/release-check/SKILL.md"))).toBe(false);
     // AGENTS.md rule index synced & reload triggered
@@ -301,19 +311,25 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
     const cwd = makeTempRepo();
     const adapter = new FakeMemoryAdapter();
 
-    // User approves rule-a and skips rule-b
-    const selectSpy = vi.fn(async (_title: string, options: string[]) => {
-      if (options[0]?.includes("rule-a")) return options[0];
-      return options[1]; // skip rule-b
+    // User approves rule-a and skips rule-b; confirm dialog receives full content preview
+    const previewSpy = vi.fn();
+    const confirmSpy = vi.fn(async (title: string, message: string) => {
+      if (title.includes("rule-a")) {
+        expect(message).toContain("# 规则 A");
+        expect(message).toContain("保持 A 幂等");
+        return true;
+      }
+      expect(message).toContain("# 规则 B");
+      return false; // skip rule-b
     });
     const ui: UIHandler = {
       hasUI: true,
       input: vi.fn(async () => undefined),
-      select: selectSpy,
-      confirm: vi.fn(async () => false),
+      select: vi.fn(async () => undefined),
+      confirm: confirmSpy,
       notify: vi.fn(),
+      showPreview: previewSpy,
     };
-
     const report = await runProjectEnv({
       cwd,
       userGoal: "新增 rule-a 和 rule-b 两条规则",
@@ -353,7 +369,8 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
       },
     });
 
-    expect(selectSpy).toHaveBeenCalledTimes(2);
+    expect(confirmSpy).toHaveBeenCalledTimes(2);
+    expect(previewSpy).toHaveBeenCalledTimes(2);
     expect(existsSync(join(cwd, ".pi/rules/rule-a.md"))).toBe(true);
     expect(existsSync(join(cwd, ".pi/rules/rule-b.md"))).toBe(false);
     expect(report.created).toContain(".pi/rules/rule-a.md");

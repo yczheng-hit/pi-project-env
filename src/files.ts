@@ -111,18 +111,18 @@ export async function applyTemplateFile(
   const absPath = join(cwd, relPath);
   if (!existsSync(absPath)) {
     if (options.requireApproval && ui.hasUI) {
-      const proposal = [
-        `建议新增：${relPath}`,
+      const previewLines = [
         ...(options.reason ? [`原因：${options.reason}`] : []),
         ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
-        "",
-        nextContent,
-      ].join("\n");
-      ui.notify(proposal, "info");
-      const optApprove = `批准新增 ${relPath}`;
-      const optSkip = `跳过 ${relPath}`;
-      const choice = await ui.select(`请确认是否新增 ${relPath}：`, [optApprove, optSkip]);
-      if (choice !== optApprove) {
+        "--- 拟创建内容 ---",
+        ...nextContent.split("\n"),
+      ];
+      ui.showPreview?.(`[project-env] 建议新增 ${relPath}`, previewLines);
+      const ok = await ui.confirm(
+        `批准新增 ${relPath}？`,
+        previewLines.join("\n"),
+      );
+      if (!ok) {
         return { status: "skipped" };
       }
     }
@@ -147,18 +147,18 @@ export async function applyTemplateFile(
   if (kind === "untouched_template") {
     if (options.requireApproval && ui.hasUI) {
       const diff = createLineDiff(relPath, current, nextContent);
-      const proposal = [
-        `建议更新：${relPath}`,
+      const previewLines = [
         ...(options.reason ? [`原因：${options.reason}`] : []),
         ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
-        "",
-        diff,
-      ].join("\n");
-      ui.notify(proposal, "info");
-      const optApprove = `批准更新 ${relPath}`;
-      const optSkip = `跳过 ${relPath}`;
-      const choice = await ui.select(`请确认是否更新 ${relPath}：`, [optApprove, optSkip]);
-      if (choice !== optApprove) {
+        "--- 变更差异 (diff) ---",
+        ...diff.split("\n"),
+      ];
+      ui.showPreview?.(`[project-env] 建议更新 ${relPath}`, previewLines);
+      const ok = await ui.confirm(
+        `批准更新 ${relPath}？`,
+        previewLines.join("\n"),
+      );
+      if (!ok) {
         return { status: "preserved" };
       }
     }
@@ -169,7 +169,8 @@ export async function applyTemplateFile(
   // Manually modified template file -> genuine conflict! Show diff and preserve by default.
   const diff = createLineDiff(relPath, current, nextContent);
   if (ui.hasUI) {
-    ui.notify(`检测到文件修改冲突：${relPath}\n${diff}`, "warning");
+    ui.showPreview?.(`[project-env] 文件修改冲突：${relPath}`, diff.split("\n"));
+    ui.notify(`检测到文件修改冲突：${relPath}（完整 diff 已显示在上方卡片）`, "warning");
     const optKeep = `保留当前文件 (${relPath})`;
     const optOverwrite = `覆盖为最新模板 (${relPath})`;
     const choice = await ui.select(`文件 ${relPath} 包含本地修改且与新模板存在差异，请选择：`, [

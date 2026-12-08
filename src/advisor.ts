@@ -323,10 +323,21 @@ export function formatSuggestionCardLines(items: SuggestionItem[]): string[] {
     const verb = item.action === "create" ? "新增" : "更新";
     const label = item.kind === "rule" ? "Rule" : "Skill";
     lines.push(`• ${verb} ${label} ${item.targetPath} — ${item.reason}`);
+    if (item.kind === "rule" && item.ruleSpec) {
+      lines.push(`  内容预览：${item.ruleSpec.title}（触发条件：${item.ruleSpec.trigger}）`);
+      if (item.ruleSpec.guidelines.length > 0) {
+        lines.push(`  核心要求：${item.ruleSpec.guidelines.slice(0, 3).join("；")}`);
+      }
+    } else if (item.kind === "skill" && item.skillSpec) {
+      lines.push(`  内容预览：${item.skillSpec.description}`);
+      if (item.skillSpec.steps.length > 0) {
+        lines.push(`  核心步骤：${item.skillSpec.steps.slice(0, 3).join(" → ")}`);
+      }
+    }
     lines.push(`  更新方案：${item.updatePlan}`);
     lines.push(`  验证方案：${item.verificationPlan}`);
   }
-  lines.push("→ 输入 `/project-env apply` 逐个查看 diff 并确认拍板，或 `/project-env dismiss` 忽略");
+  lines.push("→ 输入 `/project-env apply` 逐个查看完整内容/diff 并确认拍板，或 `/project-env dismiss` 忽略");
   return lines;
 }
 
@@ -438,27 +449,26 @@ export async function applySuggestionsOneByOne(
         : nextContent;
 
     const verb = item.action === "create" ? "新增" : "更新";
-    const summaryBlock = [
-      `[${i + 1}/${items.length}] ${verb} ${item.kind === "rule" ? "Rule" : "Skill"}: ${item.targetPath}`,
+    const kindLabel = item.kind === "rule" ? "Rule" : "Skill";
+    const previewLines = [
       `原因：${item.reason}`,
       `更新方案：${item.updatePlan}`,
       `验证方案：${item.verificationPlan}`,
-      "",
-      preview,
-    ].join("\n");
+      current !== undefined ? "--- 变更差异 (diff) ---" : "--- 拟创建内容 ---",
+      ...preview.split("\n"),
+    ];
 
     let approved = false;
     if (ui.hasUI) {
-      ui.notify(summaryBlock, "info");
-      const optApprove = `批准${verb} ${item.targetPath}`;
-      const optSkip = `跳过 ${item.targetPath}`;
-      const choice = await ui.select(
-        `[${i + 1}/${items.length}] 请确认是否${verb} ${item.targetPath}：`,
-        [optApprove, optSkip],
+      ui.showPreview?.(
+        `[project-env] [${i + 1}/${items.length}] 建议${verb} ${kindLabel}：${item.targetPath}`,
+        previewLines,
       );
-      approved = choice === optApprove;
+      approved = await ui.confirm(
+        `[${i + 1}/${items.length}] 批准${verb} ${item.targetPath}？`,
+        previewLines.join("\n"),
+      );
     }
-
     if (!approved) {
       skipped.push(item.targetPath);
       continue;

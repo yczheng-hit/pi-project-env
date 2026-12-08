@@ -123,6 +123,7 @@ export interface UIHandler {
   select(title: string, options: string[]): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   notify(message: string, level?: "info" | "warning" | "error"): void;
+  showPreview?(title: string, lines: string[]): void;
 }
 
 export interface ConflictDetail {
