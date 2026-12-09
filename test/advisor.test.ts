@@ -174,13 +174,15 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
         // Approve item 1 (Rule), skip item 2 (Skill) -> tests per-item confirmation with full content!
         confirm: vi.fn(async (title: string, message: string) => {
           if (title.includes("public-api-compat")) {
-            expect(message).toContain("--- 拟创建内容 ---");
+            expect(message).toContain("全部待审批项 (2)");
+            expect(message).toContain("release-check");
+            expect(message).toContain("--- 拟创建完整内容 ---");
             expect(message).toContain("# 公共 API 兼容性约束");
             expect(message).toContain("触发条件：修改对外导出函数或接口类型");
             expect(message).toContain("新增参数必须可选");
             return true;
           }
-          expect(message).toContain("--- 拟创建内容 ---");
+          expect(message).toContain("--- 拟创建完整内容 ---");
           expect(message).toContain("release-check");
           return false; // skip release-check
         }),
@@ -305,6 +307,47 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
       ctx,
     );
     expect(allowedRes).toBeUndefined();
+
+    // Long content (> 600 chars) must NOT be truncated in tool_call approval & works with scrollable custom UI
+    const longRuleContent = Array.from({ length: 30 }, (_, i) => `- 详细规则条目第 ${i + 1} 条：必须完整可见`).join("\n");
+    let customRenderedTop = "";
+    let customRenderedBottom = "";
+    const tuiCtx = {
+      cwd,
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        input: vi.fn(),
+        select: vi.fn(),
+        confirm: vi.fn(async () => false),
+        notify: vi.fn(),
+        custom: async (factory: any) =>
+          new Promise<boolean>((resolveDone) => {
+            const comp = factory(
+              { terminal: { rows: 18, columns: 80 }, requestRender: () => {} },
+              { fg: (_c: string, t: string) => t },
+              { matches: () => false },
+              resolveDone,
+            );
+            customRenderedTop = comp.render(80).join("\n");
+            // Jump to bottom with 'G' to inspect the very last line, then approve with 'y'
+            comp.handleInput("G");
+            customRenderedBottom = comp.render(80).join("\n");
+            comp.handleInput("y");
+          }),
+      },
+      model: undefined,
+      modelRegistry: { getAvailable: () => [], complete: vi.fn() },
+    };
+
+    const longRes = await toolCallHandler!(
+      { toolName: "write", input: { path: ".pi/rules/long-rule.md", content: longRuleContent } },
+      tuiCtx,
+    );
+    expect(longRes).toBeUndefined();
+    expect(customRenderedTop).toContain("详细规则条目第 1 条");
+    expect(customRenderedTop).toContain("可滚动查看全部");
+    expect(customRenderedBottom).toContain("详细规则条目第 30 条：必须完整可见");
   });
 
   it("enforces per-item human approval in /project-env <goal> when confirmArtifacts is true", async () => {

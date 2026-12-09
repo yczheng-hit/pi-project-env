@@ -92,6 +92,8 @@ export interface ApplyTemplateOptions {
   requireApproval?: boolean;
   reason?: string;
   verificationPlan?: string;
+  /** Optional overview of all planned Skill/Rule items so the user sees the full list during per-item approval. */
+  overviewLines?: string[];
 }
 
 /**
@@ -112,9 +114,10 @@ export async function applyTemplateFile(
   if (!existsSync(absPath)) {
     if (options.requireApproval && ui.hasUI) {
       const previewLines = [
+        ...(options.overviewLines ?? []),
         ...(options.reason ? [`原因：${options.reason}`] : []),
         ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
-        "--- 拟创建内容 ---",
+        "--- 拟创建完整内容 ---",
         ...nextContent.split("\n"),
       ];
       ui.showPreview?.(`[project-env] 建议新增 ${relPath}`, previewLines);
@@ -148,9 +151,10 @@ export async function applyTemplateFile(
     if (options.requireApproval && ui.hasUI) {
       const diff = createLineDiff(relPath, current, nextContent);
       const previewLines = [
+        ...(options.overviewLines ?? []),
         ...(options.reason ? [`原因：${options.reason}`] : []),
         ...(options.verificationPlan ? [`验证方案：${options.verificationPlan}`] : []),
-        "--- 变更差异 (diff) ---",
+        "--- 完整变更差异 (diff) ---",
         ...diff.split("\n"),
       ];
       ui.showPreview?.(`[project-env] 建议更新 ${relPath}`, previewLines);

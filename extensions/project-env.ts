@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { createLineDiff } from "../src/files.js";
 import {
   applySuggestionsOneByOne,
   evaluateTurnForSuggestions,
@@ -53,12 +56,29 @@ interface PiModelRegistry {
   ): Promise<PiAssistantMessage>;
 }
 
+interface PiCustomTuiLike {
+  requestRender?(): void;
+  terminal?: { rows?: number; columns?: number };
+}
+
+interface PiKeybindingsLike {
+  matches?(data: string, id: string): boolean;
+}
+
 interface PiUIContext {
   input(title: string, placeholder?: string): Promise<string | undefined>;
   select(title: string, options: string[]): Promise<string | undefined>;
   confirm(title: string, message: string): Promise<boolean>;
   notify(message: string, type?: "info" | "warning" | "error"): void;
   setWidget?(key: string, content: string[] | undefined): void;
+  custom?<T>(
+    factory: (
+      tui: PiCustomTuiLike,
+      theme: PiThemeLike,
+      keybindings: PiKeybindingsLike,
+      done: (value: T) => void,
+    ) => PiEntryRenderComponent & { handleInput?(data: string): void },
+  ): Promise<T>;
 }
 
 interface PiSessionEntry extends SessionBranchEntryLike {
@@ -260,6 +280,138 @@ function createPiModelCompleter(ctx: PiExtensionContext): ModelCompleter {
   };
 }
 
+function stylePreviewLine(line: string, theme: PiThemeLike): string {
+  if (line.startsWith("+++") || line.startsWith("---")) {
+    return theme.fg("accent", line);
+  }
+  if (line.startsWith("+")) {
+    return theme.fg("success", line);
+  }
+  if (line.startsWith("-")) {
+    return theme.fg("error", line);
+  }
+  if (line.startsWith("原因：") || line.startsWith("更新方案：") || line.startsWith("验证方案：") || line.startsWith("当前审批：") || line.startsWith("全部待审批项") || line.startsWith("本次计划变更")) {
+    return theme.fg("accent", line);
+  }
+  return line;
+}
+
+/**
+ * Interactive scrollable full-content approval dialog for Pi TUI.
+ * Guarantees the user can read every single line of a Rule/Skill or diff before approving,
+ * without truncation or viewport overflow. Falls back to `ctx.ui.confirm` outside TUI.
+ */
+async function showScrollableApproval(
+  ctx: PiExtensionContext,
+  title: string,
+  fullMessage: string,
+): Promise<boolean> {
+  if (!ctx.hasUI) return false;
+  if (ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
+    return ctx.ui.confirm(title, fullMessage);
+  }
+
+  const rawLines = fullMessage.split("\n");
+  const result = await ctx.ui.custom<boolean>((tui, theme, keybindings, done) => {
+    let scrollOffset = 0;
+    let lastWrappedCount = rawLines.length;
+    let lastVisibleCount = 16;
+
+    return {
+      render(width: number): readonly string[] {
+        const innerWidth = Math.max(24, width - 2);
+        const termRows = tui?.terminal?.rows ?? 28;
+        const maxVisible = Math.max(8, Math.min(20, termRows - 8));
+        lastVisibleCount = maxVisible;
+
+        const wrappedLines: string[] = [];
+        for (const rawLine of rawLines) {
+          for (const segment of wrapPlainLine(rawLine, innerWidth)) {
+            wrappedLines.push(segment);
+          }
+        }
+        lastWrappedCount = wrappedLines.length;
+        const maxOffset = Math.max(0, wrappedLines.length - maxVisible);
+        if (scrollOffset > maxOffset) scrollOffset = maxOffset;
+
+        const visible = wrappedLines.slice(scrollOffset, scrollOffset + maxVisible);
+        const border = theme.fg("dim", "─".repeat(Math.max(20, width - 2)));
+        const startNum = wrappedLines.length === 0 ? 0 : scrollOffset + 1;
+        const endNum = Math.min(wrappedLines.length, scrollOffset + visible.length);
+        const scrollStatus =
+          wrappedLines.length > maxVisible
+            ? `行 ${startNum}-${endNum} / 共 ${wrappedLines.length} 行（可滚动查看全部）`
+            : `共 ${wrappedLines.length} 行（已显示全部）`;
+
+        const out: string[] = [];
+        out.push(` ${border}`);
+        for (const t of wrapPlainLine(title, innerWidth)) {
+          out.push(` ${theme.fg("accent", t)}`);
+        }
+        out.push(` ${theme.fg("dim", scrollStatus)}`);
+        out.push(` ${border}`);
+        for (const line of visible) {
+          out.push(` ${stylePreviewLine(line, theme)}`);
+        }
+        out.push(` ${border}`);
+        for (const hint of wrapPlainLine(
+          "[y / Enter] 批准   [n / Esc] 跳过   [↑↓ / j k / PgUp PgDn / g G] 滚动查看全部",
+          innerWidth,
+        )) {
+          out.push(` ${theme.fg("accent", hint)}`);
+        }
+        out.push(` ${border}`);
+        return out;
+      },
+      handleInput(data: string): void {
+        const maxOffset = Math.max(0, lastWrappedCount - lastVisibleCount);
+        const pageStep = Math.max(4, lastVisibleCount - 2);
+
+        if (data === "y" || data === "Y" || keybindings?.matches?.(data, "tui.select.confirm") || data === "\r" || data === "\n") {
+          done(true);
+          return;
+        }
+        if (data === "n" || data === "N" || keybindings?.matches?.(data, "tui.select.cancel") || data === "\x1b") {
+          done(false);
+          return;
+        }
+        if (data === "\x1b[A" || data === "k") {
+          scrollOffset = Math.max(0, scrollOffset - 1);
+          tui?.requestRender?.();
+          return;
+        }
+        if (data === "\x1b[B" || data === "j") {
+          scrollOffset = Math.min(maxOffset, scrollOffset + 1);
+          tui?.requestRender?.();
+          return;
+        }
+        if (data === "\x1b[5~" || data === "b") {
+          scrollOffset = Math.max(0, scrollOffset - pageStep);
+          tui?.requestRender?.();
+          return;
+        }
+        if (data === "\x1b[6~" || data === " ") {
+          scrollOffset = Math.min(maxOffset, scrollOffset + pageStep);
+          tui?.requestRender?.();
+          return;
+        }
+        if (data === "g") {
+          scrollOffset = 0;
+          tui?.requestRender?.();
+          return;
+        }
+        if (data === "G") {
+          scrollOffset = maxOffset;
+          tui?.requestRender?.();
+        }
+      },
+      invalidate() {},
+    };
+  });
+
+  return result === true;
+}
+
 function createUIHandler(
   ctx: PiExtensionContext,
   showPreview?: (title: string, lines: string[]) => void,
@@ -268,7 +420,7 @@ function createUIHandler(
     hasUI: ctx.hasUI,
     input: (prompt, placeholder) => ctx.ui.input(prompt, placeholder),
     select: (title, options) => ctx.ui.select(title, options),
-    confirm: (title, message) => ctx.ui.confirm(title, message),
+    confirm: (title, message) => showScrollableApproval(ctx, title, message),
     notify: (message, level) => ctx.ui.notify(message, level),
     showPreview,
   };
@@ -378,16 +530,38 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
       };
     }
 
-    const preview =
-      typeof event.input?.content === "string"
-        ? event.input.content.slice(0, 400)
-        : typeof event.input?.text === "string"
-          ? event.input.text.slice(0, 400)
-          : "";
-    const message = preview
-      ? `AI 试图通过 ${toolName} 直接修改 ${protectedRel}：\n\n${preview}\n\n是否批准此次修改？`
-      : `AI 试图通过 ${toolName} 直接修改 ${protectedRel}，是否批准？`;
-    const ok = await ctx.ui.confirm(`人工拍板：允许修改 ${protectedRel}？`, message);
+    const absTarget = join(ctx.cwd, protectedRel);
+    let detailBody: string;
+    if (typeof event.input?.content === "string") {
+      if (existsSync(absTarget)) {
+        const current = readFileSync(absTarget, "utf8");
+        detailBody = `--- 完整变更差异 (diff) ---\n${createLineDiff(protectedRel, current, event.input.content)}`;
+      } else {
+        detailBody = `--- 拟创建完整内容 ---\n${event.input.content}`;
+      }
+    } else if (typeof event.input?.text === "string") {
+      detailBody = `--- 拟写入完整片段 (${toolName}) ---\n${event.input.text}`;
+    } else if (typeof event.input?.match === "string" || typeof event.input?.replacement === "string") {
+      detailBody = `--- 局部替换 (${toolName}) ---\n- ${String(event.input?.match ?? "")}\n+ ${String(event.input?.replacement ?? "")}`;
+    } else {
+      detailBody = JSON.stringify(event.input ?? {}, null, 2);
+    }
+
+    const fullPreviewLines = [
+      `AI 试图通过 ${toolName} 直接修改 ${protectedRel}`,
+      ...detailBody.split("\n"),
+    ];
+    if (pi.appendEntry && pi.registerEntryRenderer) {
+      pi.appendEntry<CardEntryData>(ENTRY_CARD, {
+        title: `[project-env] 直接修改审批：${protectedRel}`,
+        lines: fullPreviewLines,
+      });
+    }
+    const ok = await showScrollableApproval(
+      ctx,
+      `人工拍板：允许通过 ${toolName} 修改 ${protectedRel}？`,
+      fullPreviewLines.join("\n"),
+    );
     if (!ok) {
       return {
         block: true,

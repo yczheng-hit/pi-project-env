@@ -325,14 +325,14 @@ export function formatSuggestionCardLines(items: SuggestionItem[]): string[] {
     lines.push(`• ${verb} ${label} ${item.targetPath} — ${item.reason}`);
     if (item.kind === "rule" && item.ruleSpec) {
       lines.push(`  内容预览：${item.ruleSpec.title}（触发条件：${item.ruleSpec.trigger}）`);
-      if (item.ruleSpec.guidelines.length > 0) {
-        lines.push(`  核心要求：${item.ruleSpec.guidelines.slice(0, 3).join("；")}`);
+      for (const g of item.ruleSpec.guidelines) {
+        lines.push(`    - ${g}`);
       }
     } else if (item.kind === "skill" && item.skillSpec) {
       lines.push(`  内容预览：${item.skillSpec.description}`);
-      if (item.skillSpec.steps.length > 0) {
-        lines.push(`  核心步骤：${item.skillSpec.steps.slice(0, 3).join(" → ")}`);
-      }
+      item.skillSpec.steps.forEach((step, idx) => {
+        lines.push(`    ${idx + 1}. ${step}`);
+      });
     }
     lines.push(`  更新方案：${item.updatePlan}`);
     lines.push(`  验证方案：${item.verificationPlan}`);
@@ -433,6 +433,18 @@ export async function applySuggestionsOneByOne(
   const verifications: VerificationResult[] = [];
   let rulesChanged = false;
 
+  const overviewLines =
+    items.length > 1
+      ? [
+          `全部待审批项 (${items.length})：`,
+          ...items.map(
+            (it, idx) =>
+              `  ${idx + 1}. [${it.action === "create" ? "新增" : "更新"}] ${it.targetPath} — ${it.reason}`,
+          ),
+          "",
+        ]
+      : [];
+
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const nextContent = renderSuggestionContent(item);
@@ -451,10 +463,12 @@ export async function applySuggestionsOneByOne(
     const verb = item.action === "create" ? "新增" : "更新";
     const kindLabel = item.kind === "rule" ? "Rule" : "Skill";
     const previewLines = [
+      ...overviewLines,
+      `当前审批：第 ${i + 1}/${items.length} 项 — ${verb} ${kindLabel} ${item.targetPath}`,
       `原因：${item.reason}`,
       `更新方案：${item.updatePlan}`,
       `验证方案：${item.verificationPlan}`,
-      current !== undefined ? "--- 变更差异 (diff) ---" : "--- 拟创建内容 ---",
+      current !== undefined ? "--- 完整变更差异 (diff) ---" : "--- 拟创建完整内容 ---",
       ...preview.split("\n"),
     ];
 

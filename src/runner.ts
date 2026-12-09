@@ -238,6 +238,27 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
 
   // Materialize memory-workflow only when memory is ready and not explicitly disabled.
   const requireApproval = options.confirmArtifacts === true;
+  const plannedArtifactOverview: string[] = [];
+  if (memoryReady && !disabledSkills.has("memory-workflow")) {
+    plannedArtifactOverview.push("  - [Skill] .pi/skills/memory-workflow/SKILL.md");
+  }
+  for (const custom of plan.skills.custom) {
+    const safeName = slugify(custom.name);
+    if (!disabledSkills.has(safeName)) {
+      plannedArtifactOverview.push(`  - [Skill] .pi/skills/${safeName}/SKILL.md — ${custom.description}`);
+    }
+  }
+  const plannedRuleRemovals = new Set(plan.rules.remove.map(slugify));
+  for (const rule of plan.rules.add_or_update) {
+    const safeId = slugify(rule.id);
+    if (!plannedRuleRemovals.has(safeId)) {
+      plannedArtifactOverview.push(`  - [Rule] .pi/rules/${safeId}.md — ${rule.title}`);
+    }
+  }
+  const overviewLines =
+    plannedArtifactOverview.length > 1
+      ? [`本次计划变更的 Skill/Rule 总览 (${plannedArtifactOverview.length})：`, ...plannedArtifactOverview, ""]
+      : undefined;
 
   // Materialize memory-workflow only when memory is ready and not explicitly disabled.
   if (memoryReady && !disabledSkills.has("memory-workflow")) {
@@ -247,6 +268,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
       requireApproval,
       reason: "项目记忆库已就绪，需要配套可执行的记忆库检索/写入 Skill",
       verificationPlan: "重载后确认 /skill:memory-workflow 可见并验证其中的 basic-memory 命令参数",
+      overviewLines,
     });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
@@ -263,6 +285,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
       requireApproval,
       reason: custom.description,
       verificationPlan: `重载后确认 /skill:${safeName} 出现在可用列表并试跑核心步骤`,
+      overviewLines,
     });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
@@ -314,6 +337,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
       requireApproval,
       reason: rule.summary,
       verificationPlan: `校验 ${relPath} 触发条件与 AGENTS.md 索引路径，下次触发「${rule.trigger}」时核对规则生效`,
+      overviewLines,
     });
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
