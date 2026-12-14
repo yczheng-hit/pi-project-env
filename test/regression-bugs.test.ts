@@ -176,6 +176,63 @@ describe("Regression 1: bash tool_call approval gate for .pi/skills/ and .pi/rul
     expect(readOnlyRes).toBeUndefined();
     expect(readOnlyConfirm).not.toHaveBeenCalled();
   });
+
+  it("allows harmless compound read-only commands, git add / git -C, and other-repo paths while still blocking real mutations", async () => {
+    const cwd = makeTempRepo();
+    initRepo(cwd);
+
+    let toolCallHandler: ((event: any, ctx: any) => Promise<any>) | undefined;
+    projectEnvExtension({
+      on(event: any, handler: any) {
+        if (event === "tool_call") toolCallHandler = handler;
+      },
+      registerCommand() {},
+      sendMessage() {},
+    });
+    expect(toolCallHandler).toBeDefined();
+
+    const noUiCtx = {
+      cwd,
+      hasUI: false,
+      ui: { input: vi.fn(), select: vi.fn(), confirm: vi.fn(), notify: vi.fn() },
+      model: undefined,
+      modelRegistry: { getAvailable: () => [], complete: vi.fn() },
+    };
+
+    // Harmless commands that MUST NOT trigger approval / block
+    const allowedCommands = [
+      `git status -sb\nls -la ${cwd}/.pi/rules/ 2>/dev/null || true`,
+      "npm test && ls -la .pi/rules/ | head -n 5",
+      "cat .pi/rules/a.md 2>&1 | rg foo",
+      "git add README.md .pi/rules/pi-btw-native-provider-isolation.md && git status -sb",
+      `git -C ${cwd} add .pi/rules/demo.md`,
+      `git -C ${cwd} diff -- .pi/skills/`,
+      "ls -la /tmp/completely-other-repo/.pi/rules/",
+      "echo ok > /tmp/completely-other-repo/.pi/rules/other.md",
+    ];
+
+    for (const cmd of allowedCommands) {
+      const res = await toolCallHandler!({ toolName: "bash", input: { command: cmd } }, noUiCtx);
+      expect(res, `Expected command to be allowed: ${cmd}`).toBeUndefined();
+    }
+
+    // Mutating commands that MUST STILL be blocked in non-UI mode
+    const blockedCommands = [
+      "npm test && echo x > .pi/rules/a.md",
+      "cat .pi/rules/a.md | tee .pi/rules/b.md",
+      "git checkout -- .pi/rules/a.md",
+      "git restore .pi/rules/a.md",
+      "git rm .pi/rules/a.md",
+      `git -C ${cwd} rm .pi/skills/a/SKILL.md`,
+      `python3 -c "\nopen('.pi/rules/a.md', 'w').write('x')\n"`,
+      `echo x > ${cwd}/.pi/rules/a.md`,
+    ];
+
+    for (const cmd of blockedCommands) {
+      const res = await toolCallHandler!({ toolName: "bash", input: { command: cmd } }, noUiCtx);
+      expect(res?.block, `Expected command to be blocked: ${cmd}`).toBe(true);
+    }
+  });
 });
 
 describe("Regression 2: Skill YAML frontmatter serialization, real YAML validation, and blocking invalid publish", () => {

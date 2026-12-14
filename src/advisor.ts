@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { isAutoUpdateEnabled, slugify } from "./config.js";
 import { createLineDiff, mergeAgentsMd, writeIfChanged } from "./files.js";
@@ -620,37 +621,214 @@ const READ_ONLY_SINGLE_COMMANDS = new Set([
   "file",
   "pwd",
   "tree",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
 ]);
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "diff", "log", "ls-files", "show"]);
+/** Git subcommands that never mutate working-tree files under `.pi/skills/` or `.pi/rules/`. */
+const NON_MODIFYING_GIT_SUBCOMMANDS = new Set([
+  "status",
+  "diff",
+  "log",
+  "ls-files",
+  "show",
+  "add",
+  "check-ignore",
+  "blame",
+  "rev-parse",
+]);
 
-function isSimpleReadOnlyCommand(command: string): boolean {
-  const trimmed = command.trim();
+const GIT_FLAGS_WITH_VALUE = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function extractGitSubcommand(tokens: string[]): string | undefined {
+  let i = 1;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok === "--") return undefined;
+    if (GIT_FLAGS_WITH_VALUE.has(tok)) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    return tok;
+  }
+  return undefined;
+}
+
+/**
+ * Splits a shell string on unquoted statement separators (`\n`, `;`, `&&`, `||`)
+ * so each statement referencing `.pi/skills` or `.pi/rules` can be evaluated independently.
+ */
+function splitShellStatements(command: string): string[] {
+  const statements: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (ch === "\\" && quote !== "'" && i + 1 < command.length) {
+      cur += ch + command[i + 1];
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\n" || ch === "\r" || ch === ";") {
+      if (cur.trim()) statements.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+      if (cur.trim()) statements.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) statements.push(cur.trim());
+  return statements;
+}
+
+/** Splits a single statement on unquoted single `|` pipes. */
+function splitShellPipeline(statement: string): string[] {
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+
+  for (let i = 0; i < statement.length; i++) {
+    const ch = statement[i];
+    if (ch === "\\" && quote !== "'" && i + 1 < statement.length) {
+      cur += ch + statement[i + 1];
+      i++;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = undefined;
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && statement[i + 1] !== "|") {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function hasUnsafeShellSyntax(segment: string): boolean {
+  // Strip harmless stderr-only redirections (`2>/dev/null`, `2>&1`) before checking for I/O redirections.
+  const withoutHarmlessStderr = segment
+    .replace(/(?:^|\s)2>\s*\/dev\/null(?=\s|$)/g, " ")
+    .replace(/(?:^|\s)2>&1(?=\s|$)/g, " ");
+  return /[><&`\n\r]|\$\(/.test(withoutHarmlessStderr);
+}
+
+function isSafeNonModifyingSegment(segment: string): boolean {
+  const trimmed = segment.trim();
   if (!trimmed) return true;
-  // Any redirection, piping, chaining, command substitution, or multiline script is treated as non-read-only.
-  if (/[><|;&`\n\r]|\$\(/.test(trimmed)) {
+  if (hasUnsafeShellSyntax(trimmed)) {
     return false;
   }
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  // Drop harmless stderr redirections before tokenizing command head/args.
+  const cleaned = trimmed
+    .replace(/(?:^|\s)2>\s*\/dev\/null(?=\s|$)/g, " ")
+    .replace(/(?:^|\s)2>&1(?=\s|$)/g, " ")
+    .trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return true;
-  const head = tokens[0];
+
+  // Skip leading env assignments like `LC_ALL=C ls ...`
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+    idx++;
+  }
+  const cmdTokens = tokens.slice(idx);
+  if (cmdTokens.length === 0) return false;
+
+  const head = cmdTokens[0];
   if (READ_ONLY_SINGLE_COMMANDS.has(head)) {
     return true;
   }
   if (head === "find") {
-    return !tokens.some((t) =>
-      t === "-delete" || t === "-exec" || t === "-execdir" || t === "-ok" || t === "-okdir",
+    return !cmdTokens.some(
+      (t) => t === "-delete" || t === "-exec" || t === "-execdir" || t === "-ok" || t === "-okdir",
     );
   }
-  if (head === "git" && tokens.length >= 2 && READ_ONLY_GIT_SUBCOMMANDS.has(tokens[1])) {
-    return true;
+  if (head === "git") {
+    const sub = extractGitSubcommand(cmdTokens);
+    return Boolean(sub && NON_MODIFYING_GIT_SUBCOMMANDS.has(sub));
   }
   return false;
 }
 
+function isSafeNonModifyingStatement(statement: string): boolean {
+  const segments = splitShellPipeline(statement);
+  if (segments.length === 0) return true;
+  return segments.every((seg) => isSafeNonModifyingSegment(seg));
+}
+
+function findProtectedTargetsInStatement(cwd: string, statement: string): string[] {
+  const normalized = statement.replace(/\\/g, "/");
+  const candidateRegex = /[A-Za-z0-9._~/-]*\.pi\/(?:skills|rules)(?:\/[A-Za-z0-9._/-]*)?/g;
+  const targets = new Set<string>();
+  const home = homedir();
+
+  let match: RegExpExecArray | null;
+  while ((match = candidateRegex.exec(normalized)) !== null) {
+    let raw = match[0];
+    if (raw.startsWith("~/")) {
+      raw = join(home, raw.slice(2));
+    }
+    const protectedRel = isProtectedSkillOrRulePath(cwd, raw);
+    if (!protectedRel) continue;
+    if (protectedRel === ".pi/skills" || protectedRel.startsWith(".pi/skills/")) {
+      targets.add(".pi/skills");
+    } else if (protectedRel === ".pi/rules" || protectedRel.startsWith(".pi/rules/")) {
+      targets.add(".pi/rules");
+    }
+  }
+
+  return [...targets];
+}
+
 /**
  * Best-effort application-layer detection of bash commands that explicitly reference
- * `.pi/skills` or `.pi/rules` (relative or absolute under `cwd`) and are not simple read-only commands.
+ * current-repo `.pi/skills` or `.pi/rules` in any non-read-only / potentially modifying statement.
+ *
+ * - Evaluates compound/multiline commands statement-by-statement so harmless statements
+ *   (e.g. `ls -la .pi/rules/ 2>/dev/null`, `ls .pi/rules/ | head`, `git add .pi/rules/...`,
+ *   `git -C ... status`) do not trigger false-positive approval prompts.
+ * - Resolves absolute paths against `cwd` so references to another repo's `.pi/` do not collide.
  *
  * NOTE: This is NOT an OS-level sandbox or execution-isolation boundary. Obfuscated shell paths,
  * variable expansion, or external scripts that indirectly write to `.pi/` cannot be reliably
@@ -661,32 +839,19 @@ export function detectProtectedBashCommand(
   command: string | undefined,
 ): { targets: string[] } | undefined {
   if (!command || !command.trim()) return undefined;
-  const normalizedCmd = command.replace(/\\/g, "/");
-  const absCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 
-  const targets: string[] = [];
-  const patterns: Array<{ label: string; regex: RegExp }> = [
-    {
-      label: ".pi/skills",
-      regex: /(?:^|[\s"'`=:(/])\.pi\/skills(?:$|[\s"'`/:;)])/,
-    },
-    {
-      label: ".pi/rules",
-      regex: /(?:^|[\s"'`=:(/])\.pi\/rules(?:$|[\s"'`/:;)])/,
-    },
-  ];
+  const flaggedTargets = new Set<string>();
+  const statements = splitShellStatements(command);
 
-  for (const p of patterns) {
-    if (
-      p.regex.test(normalizedCmd) ||
-      normalizedCmd.includes(`${absCwd}/${p.label}`)
-    ) {
-      targets.push(p.label);
+  for (const stmt of statements) {
+    const stmtTargets = findProtectedTargetsInStatement(cwd, stmt);
+    if (stmtTargets.length === 0) continue;
+    if (isSafeNonModifyingStatement(stmt)) continue;
+    for (const t of stmtTargets) {
+      flaggedTargets.add(t);
     }
   }
 
-  if (targets.length === 0) return undefined;
-  if (isSimpleReadOnlyCommand(command)) return undefined;
-
-  return { targets };
+  if (flaggedTargets.size === 0) return undefined;
+  return { targets: [...flaggedTargets] };
 }
