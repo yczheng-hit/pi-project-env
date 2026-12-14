@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import YAML from "yaml";
 import { CONFIG_FILENAME, slugify } from "./config.js";
 import { TEMPLATE_MARKER_PREFIX } from "./scanner.js";
 import type { AgentsEnvConfig, CustomSkillSpec, ParentProjectInfo, RuleSpec } from "./types.js";
@@ -42,6 +43,87 @@ export function inspectTemplateFile(content: string): TemplateFileKind {
   const withoutMarker = [...lines.slice(0, idx), ...lines.slice(idx + 1)].join("\n");
   const actualSig = computeTemplateSignature(withoutMarker);
   return actualSig === expectedSig ? "untouched_template" : "modified_template";
+}
+
+/**
+ * Serializes Skill YAML frontmatter via the real `yaml` library so colons, quotes,
+ * newlines, and other YAML special characters always produce valid parseable YAML.
+ */
+export function renderSkillFrontmatter(name: string, description: string): string[] {
+  const serialized = YAML.stringify({ name, description }, { lineWidth: 0 }).trimEnd();
+  return ["---", ...serialized.split("\n"), "---"];
+}
+
+export type SkillValidationResult =
+  | { ok: true; name: string; description: string }
+  | { ok: false; issues: string[] };
+
+/**
+ * Validates a Skill Markdown file using the real YAML parser (not regex heuristics):
+ * - Frontmatter delimiters must be present at the top of the file
+ * - Frontmatter must parse via YAML.parse() into a plain object without syntax errors
+ * - `name` and `description` must both be non-empty strings (name single-line)
+ * - Markdown body after frontmatter (excluding template marker) must be non-empty
+ */
+export function validateSkillMarkdown(content: string): SkillValidationResult {
+  const issues: string[] = [];
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) {
+    return {
+      ok: false,
+      issues: ["Skill 缺少合法的 YAML frontmatter（必须以 `---` 包裹位于文件开头）"],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = YAML.parse(match[1]);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      issues: [`Skill YAML frontmatter 解析失败：${msg}`],
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      issues: ["Skill YAML frontmatter 必须解析为键值映射对象"],
+    };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const rawName = record.name;
+  const rawDesc = record.description;
+
+  if (typeof rawName !== "string" || !rawName.trim()) {
+    issues.push("Skill frontmatter 的 `name` 必须为非空字符串");
+  } else if (/[\r\n]/.test(rawName)) {
+    issues.push("Skill frontmatter 的 `name` 不得包含换行符");
+  }
+
+  if (typeof rawDesc !== "string" || !rawDesc.trim()) {
+    issues.push("Skill frontmatter 的 `description` 必须为非空字符串");
+  }
+
+  const body = content
+    .slice(match[0].length)
+    .replace(TEMPLATE_MARKER_REGEX, "")
+    .trim();
+  if (!body) {
+    issues.push("Skill 缺少正文操作步骤内容");
+  }
+
+  if (issues.length > 0) {
+    return { ok: false, issues };
+  }
+
+  return {
+    ok: true,
+    name: (rawName as string).trim(),
+    description: (rawDesc as string).trim(),
+  };
 }
 
 export interface RuleIndexEntry {
@@ -91,12 +173,10 @@ export function renderMemoryWorkflowSkill(config: AgentsEnvConfig, cliCommand = 
 
   return buildSignedTemplate(
     "memory-workflow",
-    [
-      "---",
-      "name: memory-workflow",
-      "description: 通过 Basic Memory CLI/MCP 查询已绑定的只读共享库，并将关键决策沉淀到项目记忆库。",
-      "---",
-    ],
+    renderSkillFrontmatter(
+      "memory-workflow",
+      "通过 Basic Memory CLI/MCP 查询已绑定的只读共享库，并将关键决策沉淀到项目记忆库。",
+    ),
     [
       "",
       "# 记忆库协作流程",
@@ -131,7 +211,7 @@ export function renderCustomSkill(spec: CustomSkillSpec): string {
 
   return buildSignedTemplate(
     safeName,
-    ["---", `name: ${safeName}`, `description: ${spec.description}`, "---"],
+    renderSkillFrontmatter(safeName, spec.description),
     [
       "",
       `# ${safeName}`,

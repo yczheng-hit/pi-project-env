@@ -16,6 +16,6 @@
 
 ### 项目规则（触发条件 + 文件路径）
 
-- 当前无专项规则文件，可在 `.pi/rules/<rule-name>.md` 中按需补充。
+- 当 修改 extensions/ 或 src/ 中的交互确认、diff 展示或预览通知逻辑 时，阅读 `.pi/rules/pi-extension-ui-preview.md`
 
 <!-- project-env:end -->

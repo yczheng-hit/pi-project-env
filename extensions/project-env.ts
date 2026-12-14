@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createLineDiff } from "../src/files.js";
 import {
   applySuggestionsOneByOne,
+  detectProtectedBashCommand,
   evaluateTurnForSuggestions,
   extractLatestTurnDigest,
   formatSuggestionCardLines,
@@ -10,12 +11,17 @@ import {
   shouldInspectTurn,
   type SessionBranchEntryLike,
 } from "../src/advisor.js";
+import {
+  PROJECT_ENV_LESSON_EVENT,
+  formatLessonHandoffCardLines,
+  ingestLessonCandidates,
+} from "../src/lessons.js";
 import { isAutoUpdateEnabled, setAutoUpdateEnabled } from "../src/config.js";
 import type { ModelCompleter } from "../src/planner.js";
 import { formatExecutionReport, runProjectEnv } from "../src/runner.js";
 import { buildRuntimePromptSection } from "../src/runtime.js";
 import { scanRepository } from "../src/scanner.js";
-import type { SuggestionItem, UIHandler } from "../src/types.js";
+import type { LessonHandoffPayload, SuggestionItem, UIHandler } from "../src/types.js";
 
 const EMPTY_PROMPT_QUESTION = "你希望为这个项目创建或更新什么样的 AI 开发环境？";
 const ENTRY_SUGGESTION = "project-env-suggestion";
@@ -160,6 +166,9 @@ interface PiExtensionAPI {
     ) => PiEntryRenderComponent | undefined,
   ): void;
   appendEntry?<T = unknown>(customType: string, data?: T): void;
+  events?: {
+    on(channel: string, handler: (data: unknown) => void): (() => void) | void;
+  };
   registerCommand(
     name: string,
     options: {
@@ -429,6 +438,7 @@ function createUIHandler(
 export default function projectEnvExtension(pi: PiExtensionAPI): void {
   let pendingSuggestions: SuggestionItem[] = [];
   let lastEvaluatedTurnKey: string | undefined;
+  let lastCtx: PiExtensionContext | undefined;
 
   const syncWidget = (ctx: PiExtensionContext) => {
     if (!ctx.hasUI || !ctx.ui.setWidget) return;
@@ -491,6 +501,7 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
   pi.on?.("session_start", (_event, ctx) => {
     pendingSuggestions = [];
     const entries = ctx.sessionManager?.getEntries?.() ?? [];
+    lastCtx = ctx;
     for (const entry of entries) {
       if (entry.type === "custom" && entry.customType === ENTRY_QUEUE && entry.data) {
         const data = entry.data as Partial<QueueEntryData>;
@@ -502,8 +513,58 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
     syncWidget(ctx);
   });
 
+  // Explicit lesson-candidate handoff from BTW (/btw:lesson -> project-env preview/save queue).
+  // Reuses the exact existing pendingSuggestions queue, card renderer, widget, and `/project-env apply`.
+  pi.events?.on(PROJECT_ENV_LESSON_EVENT, (raw) => {
+    if (!raw || typeof raw !== "object") return;
+    const payload = raw as Partial<LessonHandoffPayload>;
+    if (!Array.isArray(payload.candidates) || payload.candidates.length === 0) return;
+
+    const targetCwd =
+      typeof payload.cwd === "string" && payload.cwd.trim()
+        ? payload.cwd.trim()
+        : lastCtx?.cwd;
+    if (!targetCwd) return;
+
+    const snapshot = scanRepository(targetCwd);
+    const result = ingestLessonCandidates(
+      targetCwd,
+      {
+        cwd: targetCwd,
+        source: "btw",
+        presetRole: payload.presetRole ?? null,
+        createdAt: payload.createdAt,
+        candidates: payload.candidates,
+      },
+      snapshot,
+    );
+
+    if (result.suggestions.length > 0) {
+      const byId = new Map(pendingSuggestions.map((s) => [s.id, s]));
+      for (const item of result.suggestions) {
+        byId.set(item.id, item);
+      }
+      persistQueue([...byId.values()]);
+    }
+
+    const baseLines =
+      result.suggestions.length > 0 ? formatSuggestionCardLines(result.suggestions) : [];
+    const cardLines = formatLessonHandoffCardLines(result, baseLines);
+    const title = `[project-env] 来自 BTW${payload.presetRole ? ` (/${payload.presetRole})` : ""} 的教训候选（不占主线上下文）`;
+
+    if (pi.appendEntry && pi.registerEntryRenderer) {
+      pi.appendEntry<CardEntryData>(ENTRY_SUGGESTION, { title, lines: cardLines });
+    } else if (lastCtx?.hasUI) {
+      lastCtx.ui.notify(cardLines.join("\n"), "info");
+    }
+    if (lastCtx) {
+      syncWidget(lastCtx);
+    }
+  });
+
   // Runtime bridge: surface active memory bindings and .pi/rules/ (including parent project rules)
   pi.on?.("before_agent_start", (event, ctx) => {
+    lastCtx = ctx;
     const section = buildRuntimePromptSection(ctx.cwd);
     if (!section || !event.systemPromptOptions) return;
     if (!event.systemPromptOptions.sections) {
@@ -512,17 +573,57 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
     event.systemPromptOptions.sections["project_env"] = section;
   });
 
-  // Hard gate: any direct tool write/edit to .pi/skills/** or .pi/rules/** requires explicit human approval
+  // Application-layer approval gate for tool calls targeting .pi/skills/** or .pi/rules/**.
+  // Covers direct file write tools (when path is provided) and non-read-only bash commands
+  // that explicitly reference .pi/skills or .pi/rules. This is NOT an OS-level sandbox.
   pi.on?.("tool_call", async (event, ctx) => {
     const toolName = event.toolName ?? "";
-    if (!WRITE_TOOL_NAMES.has(toolName)) return undefined;
     if (!isAutoUpdateEnabled(ctx.cwd).initialized) return undefined;
+
+    if (toolName === "bash") {
+      const command = typeof event.input?.command === "string" ? event.input.command : undefined;
+      const detected = detectProtectedBashCommand(ctx.cwd, command);
+      if (!detected || !command) return undefined;
+
+      const targetSummary = detected.targets.join(" / ");
+      if (!ctx.hasUI) {
+        return {
+          block: true,
+          reason: `非交互模式下禁止通过 bash 修改受保护目录（${targetSummary}）。请先输出修改建议与验证方案，由人工确认后再执行。`,
+        };
+      }
+
+      const fullPreviewLines = [
+        `AI 试图通过 bash 执行可能修改 ${targetSummary} 的命令`,
+        "--- 完整 bash 命令 ---",
+        ...command.split("\n"),
+      ];
+      if (pi.appendEntry && pi.registerEntryRenderer) {
+        pi.appendEntry<CardEntryData>(ENTRY_CARD, {
+          title: `[project-env] bash 修改审批：${targetSummary}`,
+          lines: fullPreviewLines,
+        });
+      }
+      const ok = await showScrollableApproval(
+        ctx,
+        `人工拍板：允许执行涉及 ${targetSummary} 的 bash 命令？`,
+        fullPreviewLines.join("\n"),
+      );
+      if (!ok) {
+        return {
+          block: true,
+          reason: `用户拒绝通过 bash 修改 ${targetSummary}。请先给出具体的修改建议、改动差异和验证方案，待用户确认拍板后再修改。`,
+        };
+      }
+      return undefined;
+    }
+
+    if (!WRITE_TOOL_NAMES.has(toolName)) return undefined;
 
     const rawPath =
       typeof event.input?.path === "string" ? event.input.path : undefined;
     const protectedRel = isProtectedSkillOrRulePath(ctx.cwd, rawPath);
     if (!protectedRel) return undefined;
-
     if (!ctx.hasUI) {
       return {
         block: true,

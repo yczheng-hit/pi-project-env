@@ -162,9 +162,51 @@ export interface TurnDigest {
   tools: TurnToolSummary[];
 }
 
+export type LessonCandidateStatus = "confirmed" | "unverified";
+export type LessonRecommendedTarget = "memory" | "rule" | "skill" | "check_or_test";
+export type LessonRecurrenceDiagnosis =
+  | "not_recalled"
+  | "vague_rule"
+  | "not_executed"
+  | "stale_rule"
+  | "none";
+
+export interface LessonCandidate {
+  title: string;
+  slug?: string;
+  problem: string;
+  evidence: string;
+  cause: string;
+  applicability: string;
+  nextAction: string;
+  verification: string;
+  status: LessonCandidateStatus;
+  recommendedTarget: LessonRecommendedTarget;
+  recurrenceDiagnosis?: LessonRecurrenceDiagnosis;
+  relatedExisting?: string;
+}
+
+export interface LessonHandoffPayload {
+  cwd: string;
+  source: "btw";
+  presetRole?: string | null;
+  createdAt?: string;
+  candidates: LessonCandidate[];
+}
+
+export interface MemoryLessonSpec {
+  store: string;
+  command: string[];
+  folder: string;
+  title: string;
+  slug: string;
+  tags: string[];
+  content: string;
+}
+
 export interface SuggestionItem {
   id: string;
-  kind: "skill" | "rule";
+  kind: "skill" | "rule" | "memory";
   action: "create" | "update";
   targetPath: string;
   reason: string;
@@ -172,6 +214,8 @@ export interface SuggestionItem {
   verificationPlan: string;
   ruleSpec?: RuleSpec;
   skillSpec?: CustomSkillSpec;
+  memorySpec?: MemoryLessonSpec;
+  lessonMeta?: LessonCandidate;
 }
 
 export interface VerificationResult {

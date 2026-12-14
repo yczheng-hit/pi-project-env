@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { isAutoUpdateEnabled, slugify } from "./config.js";
 import { createLineDiff, mergeAgentsMd, writeIfChanged } from "./files.js";
+import { formatLessonMetaLines, writeMemoryLessonWithCli } from "./lessons.js";
 import { extractJsonFromText, type ModelCompleter } from "./planner.js";
 import { buildRuntimePromptSection } from "./runtime.js";
 import { inspectParentDir, scanRepository, scanRulesInDir } from "./scanner.js";
@@ -9,10 +10,12 @@ import {
   renderAgentsManagedBlock,
   renderCustomSkill,
   renderRuleMarkdown,
+  validateSkillMarkdown,
   type RuleIndexEntry,
 } from "./templates.js";
 import type {
   CustomSkillSpec,
+  MemoryLessonSpec,
   RepoSnapshot,
   RuleSpec,
   SuggestionItem,
@@ -317,12 +320,15 @@ export async function evaluateTurnForSuggestions(
  */
 export function formatSuggestionCardLines(items: SuggestionItem[]): string[] {
   const lines: string[] = [
-    `检测到 ${items.length} 条可沉淀的 Skill/Rule 更新建议，是否需要更新？`,
+    `检测到 ${items.length} 条可沉淀的经验 / Skill / Rule 更新建议，是否需要更新？`,
   ];
   for (const item of items) {
     const verb = item.action === "create" ? "新增" : "更新";
-    const label = item.kind === "rule" ? "Rule" : "Skill";
+    const label = item.kind === "rule" ? "Rule" : item.kind === "skill" ? "Skill" : "Memory";
     lines.push(`• ${verb} ${label} ${item.targetPath} — ${item.reason}`);
+    if (item.lessonMeta) {
+      lines.push(...formatLessonMetaLines(item.lessonMeta, "  "));
+    }
     if (item.kind === "rule" && item.ruleSpec) {
       lines.push(`  内容预览：${item.ruleSpec.title}（触发条件：${item.ruleSpec.trigger}）`);
       for (const g of item.ruleSpec.guidelines) {
@@ -333,6 +339,11 @@ export function formatSuggestionCardLines(items: SuggestionItem[]): string[] {
       item.skillSpec.steps.forEach((step, idx) => {
         lines.push(`    ${idx + 1}. ${step}`);
       });
+    } else if (item.kind === "memory" && item.memorySpec) {
+      lines.push(`  内容预览（Basic Memory 库：${item.memorySpec.store} / 目录：${item.memorySpec.folder}）：`);
+      for (const contentLine of item.memorySpec.content.split("\n")) {
+        lines.push(`    ${contentLine}`);
+      }
     }
     lines.push(`  更新方案：${item.updatePlan}`);
     lines.push(`  验证方案：${item.verificationPlan}`);
@@ -348,6 +359,9 @@ export function renderSuggestionContent(item: SuggestionItem): string | undefine
   if (item.kind === "skill" && item.skillSpec) {
     return renderCustomSkill(item.skillSpec);
   }
+  if (item.kind === "memory" && item.memorySpec) {
+    return item.memorySpec.content;
+  }
   return undefined;
 }
 
@@ -357,6 +371,22 @@ export function renderSuggestionContent(item: SuggestionItem): string | undefine
 export function verifyArtifact(cwd: string, item: SuggestionItem): VerificationResult {
   const checks: string[] = [];
   const issues: string[] = [];
+
+  if (item.kind === "memory") {
+    if (item.memorySpec) {
+      checks.push(`已通过审批写入 Basic Memory：${item.memorySpec.store}/${item.memorySpec.folder}/${item.memorySpec.slug}`);
+    } else {
+      issues.push("缺少 memorySpec，无法确认记忆写入目标");
+    }
+    return {
+      targetPath: item.targetPath,
+      ok: issues.length === 0,
+      checks,
+      issues,
+      manualCheck: item.verificationPlan,
+    };
+  }
+
   const absPath = join(cwd, item.targetPath);
 
   if (!existsSync(absPath)) {
@@ -393,13 +423,11 @@ export function verifyArtifact(cwd: string, item: SuggestionItem): VerificationR
       issues.push("before_agent_start 运行时路由未收录该规则");
     }
   } else {
-    const hasFrontmatter = /^---\n[\s\S]*?\n---/.test(content);
-    const hasName = /^name:\s*\S+/m.test(content);
-    const hasDesc = /^description:\s*\S+/m.test(content);
-    if (hasFrontmatter && hasName && hasDesc) {
-      checks.push("Skill YAML frontmatter (name/description) 合法");
+    const validation = validateSkillMarkdown(content);
+    if (validation.ok) {
+      checks.push(`Skill YAML frontmatter 合法（name=${validation.name}）`);
     } else {
-      issues.push("Skill 缺少合法 YAML frontmatter（需包含 name 与 description）");
+      issues.push(...validation.issues);
     }
   }
 
@@ -427,6 +455,7 @@ export async function applySuggestionsOneByOne(
   cwd: string,
   items: SuggestionItem[],
   ui: UIHandler,
+  options: { writeMemory?: (spec: MemoryLessonSpec) => Promise<void> | void } = {},
 ): Promise<ApplySuggestionsResult> {
   const applied: string[] = [];
   const skipped: string[] = [];
@@ -453,19 +482,36 @@ export async function applySuggestionsOneByOne(
       continue;
     }
 
-    const absPath = join(cwd, item.targetPath);
-    const current = existsSync(absPath) ? readFileSync(absPath, "utf8") : undefined;
+    // Pre-publish validation: never allow invalid Skill YAML/content to be published into .pi/skills/.
+    if (item.kind === "skill") {
+      const preCheck = validateSkillMarkdown(nextContent);
+      if (!preCheck.ok) {
+        skipped.push(item.targetPath);
+        verifications.push({
+          targetPath: item.targetPath,
+          ok: false,
+          checks: [],
+          issues: preCheck.issues,
+          manualCheck: item.verificationPlan,
+        });
+        continue;
+      }
+    }
+    const isMemory = item.kind === "memory";
+    const absPath = isMemory ? "" : join(cwd, item.targetPath);
+    const current = !isMemory && existsSync(absPath) ? readFileSync(absPath, "utf8") : undefined;
     const preview =
       current !== undefined
         ? createLineDiff(item.targetPath, current, nextContent)
         : nextContent;
 
     const verb = item.action === "create" ? "新增" : "更新";
-    const kindLabel = item.kind === "rule" ? "Rule" : "Skill";
+    const kindLabel = item.kind === "rule" ? "Rule" : item.kind === "skill" ? "Skill" : "Memory";
     const previewLines = [
       ...overviewLines,
       `当前审批：第 ${i + 1}/${items.length} 项 — ${verb} ${kindLabel} ${item.targetPath}`,
       `原因：${item.reason}`,
+      ...(item.lessonMeta ? formatLessonMetaLines(item.lessonMeta, "") : []),
       `更新方案：${item.updatePlan}`,
       `验证方案：${item.verificationPlan}`,
       current !== undefined ? "--- 完整变更差异 (diff) ---" : "--- 拟创建完整内容 ---",
@@ -488,11 +534,17 @@ export async function applySuggestionsOneByOne(
       continue;
     }
 
-    mkdirSync(dirname(absPath), { recursive: true });
-    writeFileSync(absPath, nextContent, "utf8");
-    applied.push(item.targetPath);
-    if (item.kind === "rule") {
-      rulesChanged = true;
+    if (isMemory && item.memorySpec) {
+      const writer = options.writeMemory ?? writeMemoryLessonWithCli;
+      await writer(item.memorySpec);
+      applied.push(item.targetPath);
+    } else {
+      mkdirSync(dirname(absPath), { recursive: true });
+      writeFileSync(absPath, nextContent, "utf8");
+      applied.push(item.targetPath);
+      if (item.kind === "rule") {
+        rulesChanged = true;
+      }
     }
   }
 
@@ -553,4 +605,88 @@ export function isProtectedSkillOrRulePath(cwd: string, rawPath: string | undefi
     return rel;
   }
   return undefined;
+}
+
+
+const READ_ONLY_SINGLE_COMMANDS = new Set([
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "rg",
+  "grep",
+  "stat",
+  "wc",
+  "file",
+  "pwd",
+  "tree",
+]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(["status", "diff", "log", "ls-files", "show"]);
+
+function isSimpleReadOnlyCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return true;
+  // Any redirection, piping, chaining, command substitution, or multiline script is treated as non-read-only.
+  if (/[><|;&`\n\r]|\$\(/.test(trimmed)) {
+    return false;
+  }
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  const head = tokens[0];
+  if (READ_ONLY_SINGLE_COMMANDS.has(head)) {
+    return true;
+  }
+  if (head === "find") {
+    return !tokens.some((t) =>
+      t === "-delete" || t === "-exec" || t === "-execdir" || t === "-ok" || t === "-okdir",
+    );
+  }
+  if (head === "git" && tokens.length >= 2 && READ_ONLY_GIT_SUBCOMMANDS.has(tokens[1])) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Best-effort application-layer detection of bash commands that explicitly reference
+ * `.pi/skills` or `.pi/rules` (relative or absolute under `cwd`) and are not simple read-only commands.
+ *
+ * NOTE: This is NOT an OS-level sandbox or execution-isolation boundary. Obfuscated shell paths,
+ * variable expansion, or external scripts that indirectly write to `.pi/` cannot be reliably
+ * decided by command-string inspection alone.
+ */
+export function detectProtectedBashCommand(
+  cwd: string,
+  command: string | undefined,
+): { targets: string[] } | undefined {
+  if (!command || !command.trim()) return undefined;
+  const normalizedCmd = command.replace(/\\/g, "/");
+  const absCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+
+  const targets: string[] = [];
+  const patterns: Array<{ label: string; regex: RegExp }> = [
+    {
+      label: ".pi/skills",
+      regex: /(?:^|[\s"'`=:(/])\.pi\/skills(?:$|[\s"'`/:;)])/,
+    },
+    {
+      label: ".pi/rules",
+      regex: /(?:^|[\s"'`=:(/])\.pi\/rules(?:$|[\s"'`/:;)])/,
+    },
+  ];
+
+  for (const p of patterns) {
+    if (
+      p.regex.test(normalizedCmd) ||
+      normalizedCmd.includes(`${absCwd}/${p.label}`)
+    ) {
+      targets.push(p.label);
+    }
+  }
+
+  if (targets.length === 0) return undefined;
+  if (isSimpleReadOnlyCommand(command)) return undefined;
+
+  return { targets };
 }

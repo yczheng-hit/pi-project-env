@@ -12,13 +12,14 @@ import { applyTemplateFile, mergeAgentsMd, removeTemplateFile, writeIfChanged } 
 import { BasicMemoryAdapter, type MemoryAdapter } from "./memory/adapter.js";
 import { resolveMemory } from "./memory/resolver.js";
 import { generateEnvPlan, type ModelCompleter } from "./planner.js";
-import { inspectParentDir, scanRepository } from "./scanner.js";
+import { inspectParentDir, scanRepository, scanRulesInDir } from "./scanner.js";
 import {
   isMemoryReady,
   renderAgentsManagedBlock,
   renderCustomSkill,
   renderMemoryWorkflowSkill,
   renderRuleMarkdown,
+  validateSkillMarkdown,
   type RuleIndexEntry,
 } from "./templates.js";
 import type {
@@ -264,15 +265,22 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
   if (memoryReady && !disabledSkills.has("memory-workflow")) {
     const relPath = ".pi/skills/memory-workflow/SKILL.md";
     const content = renderMemoryWorkflowSkill(mergedConfig, cliBinHint);
-    const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
-      requireApproval,
-      reason: "项目记忆库已就绪，需要配套可执行的记忆库检索/写入 Skill",
-      verificationPlan: "重载后确认 /skill:memory-workflow 可见并验证其中的 basic-memory 命令参数",
-      overviewLines,
-    });
-    recordOutcome(relPath, outcome.status);
-    if (outcome.conflict) conflicts.push(outcome.conflict);
-    if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+    const skillCheck = validateSkillMarkdown(content);
+    if (!skillCheck.ok) {
+      const msg = `跳过发布无效 Skill ${relPath}：${skillCheck.issues.join("；")}`;
+      warnings.push(msg);
+      pending.push(msg);
+    } else {
+      const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
+        requireApproval,
+        reason: "项目记忆库已就绪，需要配套可执行的记忆库检索/写入 Skill",
+        verificationPlan: "重载后确认 /skill:memory-workflow 可见并验证其中的 basic-memory 命令参数",
+        overviewLines,
+      });
+      recordOutcome(relPath, outcome.status);
+      if (outcome.conflict) conflicts.push(outcome.conflict);
+      if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
+    }
   }
 
   // Materialize custom skills explicitly requested by user goal.
@@ -281,6 +289,13 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     if (disabledSkills.has(safeName)) continue;
     const relPath = `.pi/skills/${safeName}/SKILL.md`;
     const content = renderCustomSkill(custom);
+    const skillCheck = validateSkillMarkdown(content);
+    if (!skillCheck.ok) {
+      const msg = `跳过发布无效 Skill ${relPath}：${skillCheck.issues.join("；")}`;
+      warnings.push(msg);
+      pending.push(msg);
+      continue;
+    }
     const outcome = await applyTemplateFile(cwd, relPath, content, ui, {
       requireApproval,
       reason: custom.description,
@@ -310,19 +325,13 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     }
   }
 
-  const ruleIndexMap = new Map<string, RuleIndexEntry>();
   const plannedRuleNames = new Set(plan.rules.add_or_update.map((r) => slugify(r.id)));
 
-  // Keep surviving existing rules indexed.
+  // Record existing rules not touched by this plan as preserved.
   for (const existingRule of snapshot.existingRules) {
     if (!existsSync(join(cwd, existingRule.path))) {
       continue;
     }
-    ruleIndexMap.set(existingRule.name, {
-      name: existingRule.name,
-      path: existingRule.path,
-      trigger: existingRule.trigger || `涉及「${existingRule.title || existingRule.name}」相关任务`,
-    });
     if (!plannedRuleNames.has(existingRule.name) && !removedRuleIds.has(existingRule.name)) {
       preserved.push(existingRule.path);
     }
@@ -342,24 +351,17 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     recordOutcome(relPath, outcome.status);
     if (outcome.conflict) conflicts.push(outcome.conflict);
     if (outcome.pendingMessage) pending.push(outcome.pendingMessage);
-
-    if (outcome.status === "skipped") {
-      continue;
-    }
-
-    const existingRule = snapshot.existingRules.find((r) => r.name === safeId);
-    const keepExistingTrigger =
-      existingRule &&
-      (!existingRule.isTemplate ||
-        outcome.conflict?.resolution === "kept" ||
-        outcome.conflict?.resolution === "pending");
-
-    ruleIndexMap.set(safeId, {
-      name: safeId,
-      path: relPath,
-      trigger: keepExistingTrigger && existingRule.trigger ? existingRule.trigger : rule.trigger,
-    });
   }
+
+  // Always build AGENTS.md rule index directly from the final on-disk `.pi/rules/*.md` files
+  // so rejected, skipped, or conflict-preserved rules stay 100% consistent with disk.
+  const finalDiskRules: RuleIndexEntry[] = scanRulesInDir(cwd)
+    .map((r) => ({
+      name: r.name,
+      path: r.path,
+      trigger: r.trigger || `涉及「${r.title || r.name}」相关任务`,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   // 8. Render and merge AGENTS.md (explicit marker section only; includes Project Goal directly)
   const mergedRequirements = mergeRequirements(
@@ -375,7 +377,7 @@ export async function runProjectEnv(options: RunProjectEnvOptions): Promise<Exec
     parentPath: projectParent,
     parentInfo: resolvedParentInfo,
     requirements: mergedRequirements,
-    rules: [...ruleIndexMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    rules: finalDiskRules,
   });
 
   const nextAgentsMd = mergeAgentsMd(snapshot.existingAgentsMd, agentsManagedBlock);
