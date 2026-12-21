@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Pi Coding Agent extension providing /project-env to initialize and update AI development environments",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "keywords": [
     "pi-package",
     "pi-extension",
