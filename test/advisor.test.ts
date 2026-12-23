@@ -204,6 +204,8 @@ describe("Skill/Rule side-channel advisor & human approval gates", () => {
 
     // 1. agent_settled triggers side-channel advisor
     await handlers["agent_settled"]({ aborted: false }, baseCtx);
+    // Advisor runs non-blocking off the foreground settlement path; yield microtasks/ticks so the mock resolves.
+    await new Promise((r) => setTimeout(r, 20));
     expect(completeSpy).toHaveBeenCalledTimes(1);
     // CRITICAL: zero sendMessage calls in interactive mode -> 0 main LLM context pollution!
     expect(sentMessages).toEqual([]);

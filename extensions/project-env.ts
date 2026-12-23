@@ -18,7 +18,7 @@ import {
 } from "../src/lessons.js";
 import { isAutoUpdateEnabled, setAutoUpdateEnabled } from "../src/config.js";
 import type { ModelCompleter } from "../src/planner.js";
-import { formatExecutionReport, runProjectEnv } from "../src/runner.js";
+// Lazy-loaded inside /project-env command so startup does not import planner/runner eagerly.
 import { buildRuntimePromptSection } from "../src/runtime.js";
 import { scanRepository } from "../src/scanner.js";
 import type { LessonHandoffPayload, SuggestionItem, UIHandler } from "../src/types.js";
@@ -673,8 +673,10 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
   });
 
   // Post-reply side-channel advisor (0 main LLM context tokens!)
-  pi.on?.("agent_settled", async (event, ctx) => {
-    if (event?.aborted) return;
+  let advisorAbort: AbortController | undefined;
+
+  pi.on?.("agent_settled", (event, ctx) => {
+    if (event?.aborted || !ctx.hasUI) return;
     const branch = ctx.sessionManager?.getBranch?.() ?? [];
     const digest = extractLatestTurnDigest(branch);
     if (!digest || digest.turnKey === lastEvaluatedTurnKey) return;
@@ -682,35 +684,46 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
 
     lastEvaluatedTurnKey = digest.turnKey;
 
-    try {
-      const snapshot = scanRepository(ctx.cwd);
-      const items = await evaluateTurnForSuggestions(
-        digest,
-        snapshot,
-        createPiModelCompleter(ctx),
-      );
-      if (items.length === 0) return;
+    // Run advisor off the foreground settlement path with a bounded timeout so the user can type immediately.
+    advisorAbort?.abort();
+    const controller = new AbortController();
+    advisorAbort = controller;
+    const timeout = setTimeout(() => controller.abort(), 25_000);
+    timeout.unref?.();
 
-      // Merge into pending queue (dedupe by item id)
-      const byId = new Map(pendingSuggestions.map((s) => [s.id, s]));
-      for (const item of items) {
-        byId.set(item.id, item);
-      }
-      persistQueue([...byId.values()]);
+    const cwd = ctx.cwd;
+    const completer = createPiModelCompleter({ ...ctx, signal: controller.signal });
+    void (async () => {
+      try {
+        const snapshot = scanRepository(cwd);
+        if (controller.signal.aborted) return;
+        const items = await evaluateTurnForSuggestions(digest, snapshot, completer);
+        if (controller.signal.aborted || items.length === 0) return;
 
-      const cardLines = formatSuggestionCardLines(items);
-      if (pi.appendEntry && pi.registerEntryRenderer) {
-        pi.appendEntry<CardEntryData>(ENTRY_SUGGESTION, {
-          title: "[project-env] Skill / Rule 更新建议（旁路提示，不占主线上下文）",
-          lines: cardLines,
-        });
-      } else if (ctx.hasUI) {
-        ctx.ui.notify(cardLines.join("\n"), "info");
+        // Merge into pending queue (dedupe by item id)
+        const byId = new Map(pendingSuggestions.map((s) => [s.id, s]));
+        for (const item of items) {
+          byId.set(item.id, item);
+        }
+        persistQueue([...byId.values()]);
+
+        const cardLines = formatSuggestionCardLines(items);
+        if (pi.appendEntry && pi.registerEntryRenderer) {
+          pi.appendEntry<CardEntryData>(ENTRY_SUGGESTION, {
+            title: "[project-env] Skill / Rule 更新建议（旁路提示，不占主线上下文）",
+            lines: cardLines,
+          });
+        } else if (ctx.hasUI) {
+          ctx.ui.notify(cardLines.join("\n"), "info");
+        }
+        syncWidget(ctx);
+      } catch {
+        // Side-channel advisor errors must never disturb the main session.
+      } finally {
+        clearTimeout(timeout);
+        if (advisorAbort === controller) advisorAbort = undefined;
       }
-      syncWidget(ctx);
-    } catch {
-      // Side-channel advisor errors must never disturb the main session.
-    }
+    })();
   });
 
   pi.registerCommand("project-env", {
@@ -849,6 +862,7 @@ export default function projectEnvExtension(pi: PiExtensionAPI): void {
       }
 
       try {
+        const { formatExecutionReport, runProjectEnv } = await import("../src/runner.js");
         const report = await runProjectEnv({
           cwd: ctx.cwd,
           userGoal,

@@ -126,6 +126,7 @@ export function extractLatestTurnDigest(entries: SessionBranchEntryLike[]): Turn
   if (!userPrompt) return undefined;
 
   const tools: TurnToolSummary[] = [];
+  const toolById = new Map<string, TurnToolSummary>();
   let assistantReply = "";
   let lastEntryId = userEntry.id ?? String(lastUserIdx);
 
@@ -151,7 +152,11 @@ export function extractLatestTurnDigest(entries: SessionBranchEntryLike[]): Turn
                   : typeof args.command === "string"
                     ? args.command.slice(0, 100)
                     : undefined;
-              tools.push({ name: rec.name, target });
+              const summary: TurnToolSummary = { name: rec.name, target };
+              tools.push(summary);
+              if (typeof rec.id === "string" && rec.id) {
+                toolById.set(rec.id, summary);
+              }
             }
           }
         }
@@ -163,11 +168,14 @@ export function extractLatestTurnDigest(entries: SessionBranchEntryLike[]): Turn
     } else if (e.message.role === "toolResult") {
       const text = extractTextFromContent(e.message.content);
       const isError = e.message.isError === true;
-      const lastTool = tools[tools.length - 1];
-      if (lastTool) {
-        lastTool.isError = isError;
+      const callId = typeof (e.message as { toolCallId?: unknown }).toolCallId === "string"
+        ? (e.message as { toolCallId: string }).toolCallId
+        : undefined;
+      const matchedTool = (callId ? toolById.get(callId) : undefined) ?? tools[tools.length - 1];
+      if (matchedTool) {
+        matchedTool.isError = isError;
         if (isError && text) {
-          lastTool.preview = text.slice(0, 200);
+          matchedTool.preview = text.slice(0, 200);
         }
       }
     }
@@ -179,7 +187,7 @@ export function extractLatestTurnDigest(entries: SessionBranchEntryLike[]): Turn
     turnKey: `${userEntry.id ?? lastUserIdx}:${lastEntryId}`,
     userPrompt,
     assistantReply,
-    tools: tools.slice(0, 20),
+    tools: tools.slice(-20),
   };
 }
 
